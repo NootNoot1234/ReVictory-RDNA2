@@ -1,5 +1,80 @@
 # RDNA 2 parity, cache integrity and streaming safety audit
 
+## PR #7: Windows CI diagnosis and remaining hardware checks
+
+PR: https://github.com/NootNoot1234/ReVictory-RDNA2/pull/7
+
+The cache refresh and its regression tests are committed and pushed on the
+existing working branch. CI now runs the shader-cache suite explicitly before
+the complete default workspace suite. `.github/scripts/cargo-ci.ps1` preserves
+Cargo's arguments/output and propagates its exit code; on failure it publishes
+bounded excerpts as check annotations. This was needed because Actions log
+archives redirect outside this sandbox's network allowlist. No tests, lint
+levels or required jobs were disabled. Annotations are chunked below GitHub's
+4096-character per-message limit.
+
+### Failures reproduced and fixed, without raising MSRV or weakening tests
+
+1. **Clippy incompatible MSRV** (`shader_cache.rs::PackLock::new` / `Drop`).
+   The pinned compiler is newer, but workspace `rust-version` is 1.88;
+   `std::fs::File::lock/unlock` requires 1.89. Replaced those calls with
+   synchronous Win32 `LockFileEx/UnlockFileEx` over the same full-file range.
+   `crates/victory-gpu/Cargo.toml` explicitly enables FileSystem and System_IO
+   bindings. The workspace MSRV and strict `-D warnings` remain unchanged.
+   Both Clippy configurations passed in run `47576453484` (`e844d8e`).
+2. **Windows torn-tail repair access failure** (`ShaderPack::open`,
+   `append_pack_record`). The writer was append-only; opening a separate
+   write-capable flush handle did not grant `SetEndOfFile` access to the
+   handle actually used by `set_len`. The existing
+   `torn_pack_tail_is_repaired_before_future_appends` test failed with OS
+   error 5 (Access is denied), in both targeted and all-features runs.
+   Use a non-truncating read/write writer, then explicitly seek to the
+   validated append point under the same mutex/OS lock. Header checking,
+   mapped-tail unmapping, repair failures' loose-cache fallback, and the
+   failing regression's assertions remain intact.
+
+Run `47576453484` already passed both new refresh tests and 11/12 targeted
+shader-cache tests. Its all-features GPU suite reported 784 passed, one failed,
+45 ignored; the failure was the same unmodified torn-tail test. Workspace
+check, release binary build and settings tests passed. Commit `58e34e0` fixes
+the repair access failure; the PR's subsequent CI result must confirm the
+complete workspace suites, rather than treating the earlier partial pass as
+an all-green result. Historical run `47573172720` diagnostics could not be
+downloaded; these findings come from reproducing its source failures in the
+PR, not from pretending the old logs were available.
+
+### Additional source review and hardware test notes
+
+- **Coherency/barriers:** `emit/lower/memory.rs::find_coherent` still marks
+  selected GLC buffer-load UAVs; it is not a complete image/GLC/SLC/DLC
+  coherency proof. `emit/lower/mod.rs` emits `s_barrier` with mode `0xB`
+  (group sync, global UAV fence, group-shared fence) for UAV-writing shaders,
+  otherwise `0x9`; existing divergent-path/group-sync policy can omit the
+  rendezvous bit to avoid a hang. No speculative all-resource fence or
+  cache-flag reinterpretation is added. Needed on Navi 21: cross-workgroup
+  producer/poller UAV litmus tests and image visibility tests, plus
+  cross-dispatch resource/UAV barrier traces. Do not run a potentially
+  unbounded polling shader without a bounded timeout.
+- **Pressure/spilling:** `emit/architecture.rs::relax_wave32` and
+  `emit/lower/mod.rs::Lower::new` retain the >=64-VGPR/no-LDS/no-cross-half
+  gates; the boundary/safety unit test remains enabled. `spill.rs` concerns
+  guest user-data tables, not measured driver VGPR spill traffic. Validate
+  actual Navi 21 generated ISA, scratch usage and occupancy for representative
+  63/64/128/256 guest-VGPR programs in both safe and cross-half/LDS cases.
+  Do not lower thresholds based on guest counts alone.
+- **Streaming:** `xmem.rs::section_lengths/make_sections` preserve reserved
+  Windows backing, existing 64-MiB splitting and allocation exceptions;
+  `xmem/soft.rs::ahead_pages/touched/beside` retain checked sequential page
+  selection, hole/busy/mapped stops and queue deduplication. No concrete
+  additional fault/remap corruption was established from this source review,
+  so no arbitrary queue cap, section-size or protection change is introduced.
+  Compare explicit read-ahead 0 and 8 over repeated multi-terrain transitions
+  with identical cache/settings; track p95/p99 frame time, fault-handler CPU
+  time, peak commit/working set, view count and mapping queue high-water marks.
+  Then test clean window close with work in flight and verify the exact PID
+  exits and final cache/breadcrumb records survive. CI/WARP is not a sustained
+  RX 6800 XT terrain-streaming or fragmentation test.
+
 ## Follow-up: build verification and external cache visibility (2026-12-05)
 
 ### Blocking build error: already fixed and verified on Windows CI
