@@ -43,6 +43,20 @@ an all-green result. Historical run `47573172720` diagnostics could not be
 downloaded; these findings come from reproducing its source failures in the
 PR, not from pretending the old logs were available.
 
+3. **WARP versus the deliberately emulated RDNA min/max shortcut**
+   (`victory-shader/src/emit/isa_tests.rs::run/warp_hardware_only`). After the
+   pack repair passed, run `47577347560` exposed five signed-zero mismatches
+   in `v_min3_f16`/`v_max3_f16`, exclusively with `rdna::MAX_MIN` enabled.
+   `lower/operands.rs::max_min/max_min_f16` intentionally omit signed-zero
+   fixups for that hardware-only shortcut; WARP FMin/FMax is allowed either
+   zero sign. Make this classification depend on the tested RDNA bits:
+   skip only those two operations' RDNA shortcut execution on WARP, still
+   decode/lower every case, and retain exact-bit execution of the portable
+   `rdna=0` path. Physical-adapter execution and expected bits/tolerances are
+   unchanged. The classifier regression explicitly requires portable f16
+   min3/max3 and integer min3/max3 cases to remain executable. This is not
+   a translator-output change and does not invalidate valid cache-v3 entries.
+
 ### Additional source review and hardware test notes
 
 - **Coherency/barriers:** `emit/lower/memory.rs::find_coherent` still marks
