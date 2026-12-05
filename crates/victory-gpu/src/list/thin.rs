@@ -1143,7 +1143,7 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| victory_core::workers::host_workers().0).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::translates();

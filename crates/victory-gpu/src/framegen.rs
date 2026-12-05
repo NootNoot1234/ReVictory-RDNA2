@@ -477,20 +477,18 @@ fn load(path: &Path) -> Result<Api, String> {
         offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
         "FidelityFX: frame generation versions the SDK offers this adapter"
     );
-    // (FSR 4's generation where the SDK offers it for the card, with a fixed
-    // camera in place of the one the title's upscaling does not give: seen
-    // from above, 3.1 left a faint second copy of cars and people on the road
-    // beside them. `VICTORY_FRAMEGEN_VERSION=3`: 3.1.)
-    let four = std::env::var_os("VICTORY_FRAMEGEN_VERSION").is_none_or(|v| v != "3");
+    // RDNA 2 defaults to FSR 3.1 HUD-less generation. FSR 4 is opt-in only.
+    let four = std::env::var_os("VICTORY_FRAMEGEN_VERSION").is_some_and(|v| v == "4");
     let newest = offered.iter().position(|(_, name)| name.starts_with("4.")).filter(|_| four);
     let provider = newest.or_else(|| choose(&offered)).map(|at| offered[at].clone());
     if newest.is_some() {
         PREPARE_V2.store(true, Relaxed);
     }
     if provider.is_none() {
-        tracing::warn!(
-            "FidelityFX: no FSR 3.1 frame generation offered; the DLL's default is used, without the camera position it may want (the upscaler's dispatch has none)"
-        );
+        return Err("FidelityFX: no FSR 3.1 frame generation offered; use the bundled SDK 2.4.0 DLLs (3.1.6). Refusing an unspecified provider".into());
+    }
+    if !four && provider.as_ref().is_some_and(|(_, name)| fsr_3_1_patch(name) != Some(6)) {
+        tracing::warn!(?provider, "external SDK lacks validated FSR FG 3.1.6; using a 3.1 compatibility provider");
     }
     Ok(Api {
         _library: library,
@@ -551,10 +549,14 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
     patch[..digits].parse().ok()
 }
 
-/// The newest FSR 3.1 frame generation offered: it works from the depth and
+/// Prefer validated FSR 3.1.6, otherwise the newest 3.1 compatibility provider: it works from the depth and
 /// motion vectors the upscaler has; FSR 4's wants the camera's position and
 /// axes, which the title's upscaling does not give.
 fn choose(offered: &[(u64, String)]) -> Option<usize> {
+    // Canonical SDK 2.4.0 provider. External SDKs retain 3.1 fallback support.
+    if let Some(at) = offered.iter().position(|(_, name)| fsr_3_1_patch(name) == Some(6)) {
+        return Some(at);
+    }
     offered
         .iter()
         .enumerate()
@@ -1895,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_fsr_3_1_frame_generation_is_asked_for() {
+    fn fsr_frame_generation_prefers_validated_patch_then_compatibility() {
         let offered = |names: &[&str]| -> Vec<(u64, String)> {
             names
                 .iter()
@@ -1904,6 +1906,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(choose(&offered(&["4.0.2", "3.1.6", "3.1.5"])), Some(1));
+        assert_eq!(choose(&offered(&["3.1.7", "3.1.6"])), Some(1));
         assert_eq!(choose(&offered(&["FSR 3.1.10", "3.1.9"])), Some(0));
         assert_eq!(choose(&offered(&["4.0.2", "3.10.0"])), None);
         assert_eq!(choose(&[]), None);

@@ -498,6 +498,7 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    hash.update(&victory_shader::emit::wave_policy_key());
     // Device-dependent effective switches hashed dynamically after host probe
     // so `VICTORY_NVIDIA` and `Native16BitShaderOpsSupported` never cause
     // cache collisions between AMD and NVIDIA adapters.

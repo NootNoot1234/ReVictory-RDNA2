@@ -1,14 +1,15 @@
 @echo off
+rem RX 6000 default: FSR 3.1.6 Balanced + HUD-less FG. Add noframegen to disable FG.
 rem Starts the game through VIctory with the settings of scripts\play.ps1 -Fast -Stream.
 rem Put victory.exe and the victory-*.cmd files in the game's folder (next to
 rem game_scarlett_master.exe) and run this. A log is written to victory-logs\.
 rem   victory-play.cmd raytracing    also turns the title's ray tracing on (slower)
 rem   victory-play.cmd fsr3          AMD's PC upscaler, FSR 3.1, in place of the title's own
 rem                                  (3840x2160 out; add balanced or performance for less in
-rem                                  than quality's 2560x1440). Upscaling only (frame
-rem                                  generation: framegen). Needs AMD's DLL: see
+rem                                  than quality's 2560x1440). FG is on by default
+rem                                  (noframegen disables). Needs AMD's DLL: see
 rem                                  victory-settings.cmd.
-rem   victory-play.cmd fsr4          the same with FSR 4 where the card has it (else FSR 3.1)
+rem   victory-play.cmd fsr4          experimental FSR 4 (not recommended for RX 6000)
 rem   victory-play.cmd fsr3 framegen AMD's FSR frame generation on top (with fsr3 or fsr4):
 rem                                  a frame made between each two of the game's. Needs
 rem                                  amd_fidelityfx_framegeneration_dx12.dll next to the
@@ -35,10 +36,10 @@ if not exist "%~dp0game_scarlett_master.exe" (
     exit /b 1
 )
 call "%~dp0victory-settings.cmd"
-set "FSR_PROFILE=quality"
-set "VICTORY_FSR_VERSION="
+set "FSR_PROFILE=balanced"
+set "VICTORY_FSR_VERSION=3"
 set "VICTORY_FSR_4K="
-set "VICTORY_FSR_FRAMEGEN="
+set "VICTORY_FSR_FRAMEGEN=1"
 set "SOFT_PAGES=1"
 :words
 if "%~1"=="" goto words_done
@@ -49,6 +50,7 @@ if /i "%~1"=="nosoftpages" set "SOFT_PAGES="
 if /i "%~1"=="fsr3" set "VICTORY_FSR_VERSION=3"
 if /i "%~1"=="fsr4" set "VICTORY_FSR_VERSION=4"
 if /i "%~1"=="framegen" set "VICTORY_FSR_FRAMEGEN=1"
+if /i "%~1"=="noframegen" set "VICTORY_FSR_FRAMEGEN=0"
 if /i "%~1"=="quality" set "FSR_PROFILE=quality"
 if /i "%~1"=="balanced" set "FSR_PROFILE=balanced"
 if /i "%~1"=="performance" set "FSR_PROFILE=performance"
@@ -69,9 +71,9 @@ if not defined VICTORY_FSR_VERSION goto fsr_done
 set "VICTORY_FSR_4K=%FSR_PROFILE%"
 if defined VICTORY_FIDELITYFX_DIR echo FSR %VICTORY_FSR_VERSION% %FSR_PROFILE%, AMD's DLL from %VICTORY_FIDELITYFX_DIR%
 if not defined VICTORY_FIDELITYFX_DIR echo FSR %VICTORY_FSR_VERSION% %FSR_PROFILE%: AMD's DLL's folder from victory.toml [paths].fidelityfx_dir, see victory-settings.cmd
-if defined VICTORY_FSR_FRAMEGEN echo Frame generation on (needs amd_fidelityfx_framegeneration_dx12.dll in the same folder)
+if "%VICTORY_FSR_FRAMEGEN%"=="1" echo Frame generation on (needs amd_fidelityfx_framegeneration_dx12.dll in the same folder)
 :fsr_done
-if defined VICTORY_FSR_FRAMEGEN if not defined VICTORY_FSR_4K (
+if "%VICTORY_FSR_FRAMEGEN%"=="1" if not defined VICTORY_FSR_4K (
     echo framegen needs fsr3 or fsr4: frame generation takes the PC upscaler's depth and motion vectors.
     pause
     exit /b 1

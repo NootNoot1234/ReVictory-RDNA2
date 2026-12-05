@@ -36,7 +36,9 @@ set VICTORY_CARD_BUFFERS_MIN_KB=1024
 set VICTORY_UP_QUEUE=1
 set VICTORY_JOIN_BARRIERS=1
 set VICTORY_WIDE_SPIN=200
-set VICTORY_THIN_THREADS=12
+rem Leave worker overrides unset: Rust uses the bounded CPU-scaled Auto policy.
+set "VICTORY_THIN_THREADS="
+set "VICTORY_WIDE_THREADS="
 set VICTORY_PLACED_ORDER=1
 set VICTORY_GPU_ONLY=1
 set VICTORY_ASYNC_ALIAS=1
@@ -72,3 +74,13 @@ rem table on, with the five switches it is played with.
 set "VICTORY_SOFT_PAGES="
 set "VICTORY_SOFT_TITLE_MAPS="
 set "VICTORY_SOFT_WRITE_PAGES="
+
+rem Radeon RX 6000 canonical defaults (advanced overrides remain available).
+set VICTORY_CARD_AWAKE=0
+set VICTORY_VRAM_RESERVE=1
+set VICTORY_ROOT_REACH_KB=1024
+set VICTORY_THIN_SPLIT=0
+set VICTORY_LANE_CORE=0
+set VICTORY_FRAMEGEN_VERSION=3
+set VICTORY_FRAMEGEN_HUDLESS=1
+set VICTORY_DLSS5=0

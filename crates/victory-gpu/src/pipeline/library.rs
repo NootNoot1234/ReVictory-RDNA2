@@ -822,6 +822,9 @@ fn open(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob, migrated: boo
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
+    // Never load RDNA 3 fork entries, even if DXIL happens to be identical.
+    h.update(b"ReVictory-RDNA2-pso-v1");
+    h.update(&victory_shader::emit::wave_policy_key());
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);

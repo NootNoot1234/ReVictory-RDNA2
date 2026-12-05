@@ -529,7 +529,10 @@ fn threads_count() -> usize {
         std::env::var("VICTORY_SUBMIT_PREP_THREADS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4usize)
+            .unwrap_or_else(|| {
+                let logical = std::thread::available_parallelism().map_or(4, usize::from);
+                victory_core::workers::auto_prep_workers(logical)
+            })
             .clamp(1, 8)
     })
 }

@@ -94,6 +94,8 @@
 
 pub(crate) use victory_dxil::bitcode;
 mod container;
+pub mod architecture;
+pub use architecture::{GpuArchitecture, host_architecture, set_host_architecture, wave_policy_key};
 #[cfg(all(test, windows))]
 mod cube_array_tests;
 #[cfg(all(test, windows))]
@@ -434,8 +436,9 @@ pub fn native_fp16() -> bool {
         && lower::host_native_fp16()
 }
 
-/// Whether to allow Wave32 relaxation on wave64 compute shaders that never
-/// cross 32-lane halves and use no cross-wave LDS (`VICTORY_WAVE32_RELAX=1`).
+/// Enable architecture-gated Wave32 relaxation (`VICTORY_WAVE32_RELAX=1`).
+/// Native Wave64 hosts must also pass `GpuArchitecture::relax_wave32`: RDNA 2
+/// needs >=64 guest VGPRs, and both RDNA policies reject LDS/cross-half code.
 pub fn wave32_relax() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
@@ -469,6 +472,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(fast_math());
     out.push(u8::from(wave32_relax()));
+    out.extend_from_slice(&wave_policy_key());
     out.push(u8::from(native_fp16()));
     out.push(u8::from(lower::mesh_split_on()));
     out.push(u8::from(lower::nvidia_mode()));

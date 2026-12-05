@@ -296,6 +296,27 @@ pub fn native_fp16_supported(device: &ID3D12Device) -> bool {
     }
 }
 
+/// Architecture of the device actually selected (not the first DXGI adapter).
+pub fn architecture(device: &ID3D12Device) -> super::GpuArchitecture {
+    // The requested broad PCI range also covers non-gaming products. Require
+    // native Wave32/Wave64 before applying any RDNA occupancy policy.
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: a live device and a feature structure of the requested size.
+    let supported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut waves).cast(),
+            size_of_val(&waves) as u32,
+        ).is_ok()
+    };
+    if !supported || waves.WaveLaneCountMin != 32 || waves.WaveLaneCountMax != 64 {
+        return super::GpuArchitecture::Unknown;
+    }
+    adapter_desc(device).map_or(super::GpuArchitecture::Unknown, |d| {
+        super::GpuArchitecture::from_pci(d.VendorId, d.DeviceId)
+    })
+}
+
 /// Whether `device` is an NVIDIA adapter (`VendorId == 0x10de`).
 pub fn is_nvidia(device: &ID3D12Device) -> bool {
     adapter_desc(device).is_ok_and(|desc| desc.VendorId == VENDOR_NVIDIA)
@@ -527,6 +548,7 @@ impl Host {
     /// The maximum wave size and whether the adapter is AMD RDNA, for
     /// offline shader translation followed by host pipeline creation.
     pub fn translation_caps(&self) -> Option<(u32, bool)> {
+        super::set_host_architecture(architecture(&self.device));
         let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a feature structure of the requested type and size.
         unsafe {
