@@ -381,7 +381,8 @@ pub fn has_host_device() -> bool {
 }
 
 /// Pre-populates `static-samplers.txt` from all shaders currently in
-/// `shaders-pack.bin` (NVIDIA `VICTORY_SAMPLER_ORDER` only) before warm
+/// the active architecture/policy packed store (NVIDIA `VICTORY_SAMPLER_ORDER`
+/// only) before warm
 /// workers launch so their very first `samplers::prime()` primes every static
 /// sampler in deterministic order and every PSO can be stored in the library.
 pub fn seed_static_samplers() {

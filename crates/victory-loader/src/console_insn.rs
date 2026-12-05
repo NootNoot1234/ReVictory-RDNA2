@@ -51,7 +51,7 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// again. Emulated, each pass of such a wait loop is two trips into Windows and back, through
 /// every vectored handler, and no lighter a wait for it: the emulation does no more than
 /// `pause` either, and the loop looks at its value again after it. On by default;
-/// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
+/// Unsupported atomic patch alignment falls back to emulation.
 const fn patches_waits() -> bool {
     true
 }
@@ -69,7 +69,7 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
 /// by a jump to the same loop with plain stores ([`clzero_stub`]). Run cpu-5 (the dorm): 25,000
 /// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
 /// some kilobytes each; ten times what the wait instructions raised. On by default;
-/// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.
+/// Unsupported patch alignment or stub allocation falls back to emulation.
 const fn patches_clzero() -> bool {
     true
 }
@@ -150,6 +150,9 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
     unsafe {
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        // Publish the fully written executable stub before publishing its jump.
+        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(), stub as *const _, body.len());
         *used += body.len().next_multiple_of(16);
         patch(at, [a, b, c, d, e], jump)
     }
@@ -179,16 +182,24 @@ static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// # Safety
 /// `at` is in code that stays mapped, and `patch` does for it what `was` does.
 unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool {
+    // SAFETY: forwarded from the caller; equal-size arrays.
+    unsafe { patch_bytes(at, &was, &patch) }
+}
+
+/// Dynamic-size variant for decoded CLWB (including prefixes/addressing bytes).
+/// Same safety contract as `patch`; refuses torn multiword publication.
+unsafe fn patch_bytes(at: usize, was: &[u8], patch: &[u8]) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+    let n = was.len();
+    if n == 0 || n != patch.len() || (at & 15) + n > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
-    let here = (at & 15)..(at & 15) + N;
+    let here = (at & 15)..(at & 15) + n;
     let mut old = 0u32;
     // SAFETY: the aligned 16 bytes around the instruction lie in one page of mapped code, made
     // writable for the store and put back; the processor has the instruction (asked above).
@@ -204,7 +215,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
                 // (Another thread's fault at the same place: done already.)
                 break true;
             }
-            let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
+            let Some(new) = (bytes == was).then(|| with_patch(now, at, patch)).flatten() else {
                 break false;
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
@@ -383,7 +394,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     {
         seen.push(std::mem::discriminant(&what));
         if what != ConsoleOnly::Ud2 {
-            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
+            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "console CPU instruction handled; patch attempted where supported (first occurrence of kind)");
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -393,16 +404,16 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                }
+            // No bytewise live-code writes: use the same atomic publication,
+            // protection restore and instruction-cache flush as the wait patches.
+            // SAFETY: decoded instruction bytes in mapped title code; NOP matches
+            // the existing PC cache-writeback emulation.
+            if unsafe { patch_bytes(rip, &code[..len], &[0x90; 15][..len]) } {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(at = format_args!("{rip:#x}"), len, "CLWB atomic patch unavailable; this site stays emulated"));
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
@@ -583,6 +594,32 @@ mod tests {
                 assert!(!patch(at + 46, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]), "crosses its sixteen bytes");
             }
             assert_eq!(std::slice::from_raw_parts(page.add(46), 3), [0x0f, 0x01, 0xfa]);
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(page.cast(), &mut m, size_of_val(&m));
+            assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn clwb_patches_variable_length_bytes_atomically_and_preserves_neighbors() {
+        use windows_sys::Win32::System::Memory::*;
+        if !std::is_x86_feature_detected!("cmpxchg16b") { return; }
+        // SAFETY: an allocated, private test page; never executed.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            std::ptr::write_bytes(page, 0xcc, 4096);
+            let code = [0x66, 0x0f, 0xae, 0x30]; // clwb [rax]
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(4), code.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            assert!(patch_bytes(page as usize + 4, &code, &[0x90; 4]));
+            assert!(patch_bytes(page as usize + 4, &code, &[0x90; 4])); // another fault in flight
+            assert_eq!(std::slice::from_raw_parts(page.add(4), 4), &[0x90; 4]);
+            assert_eq!((*page.add(3), *page.add(8)), (0xcc, 0xcc));
+            assert!(!patch_bytes(page as usize + 14, &code, &[0x90; 4]));
+            assert!(!patch_bytes(page as usize + 4, &code, &[0x90; 3]));
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);

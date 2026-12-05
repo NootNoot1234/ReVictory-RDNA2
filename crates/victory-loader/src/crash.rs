@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
     VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -57,6 +57,9 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // SAFETY: the current OS thread ID, matching PSO breadcrumb IDs.
+            let tid = unsafe { GetCurrentThreadId() };
+            victory_core::last_words::note(format_args!("Rust panic tid={tid}: {info}; inspect unmatched per-thread PSO BEGIN records"));
             print(info);
             append_to_log(&format!(
                 "VIctory: panic on thread {:?}: {info}\n{}",
@@ -85,6 +88,7 @@ fn append_to_log(text: &str) {
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
         let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = f.sync_data();
     }
 }
 

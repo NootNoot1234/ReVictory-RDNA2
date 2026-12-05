@@ -21,15 +21,15 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
 const FORMAT: u32 = 2;
-/// Packed append-only shader store filename inside the shader cache directory.
-const PACK_FILE: &str = "shaders-pack.bin";
+/// Packed store ABI header; filename additionally encodes architecture/policy.
+const PACK_HEADER: &[u8; 16] = b"VSP3RDNA2policy3";
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
@@ -37,7 +37,26 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
-static PACK: OnceLock<ShaderPack> = OnceLock::new();
+static PACK: OnceLock<Option<ShaderPack>> = OnceLock::new();
+static PACK_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+// Lazy: host architecture is established before sampler priming / translation.
+// Never probe the host here: sampler priming runs inside host initialization.
+fn pack() -> Option<&'static ShaderPack> {
+    let dir = PACK_DIR.get()?;
+    PACK.get_or_init(|| match ShaderPack::open(dir) {
+        Ok(pack) => Some(pack),
+        Err(e) => {
+            tracing::warn!(error = %e, "packed shader cache unavailable; using keyed loose files");
+            None
+        }
+    }).as_ref()
+}
+
+fn pack_file(policy: [u8; 8]) -> String {
+    let signature: String = policy.iter().map(|b| format!("{b:02x}")).collect();
+    format!("shaders-pack-rdna2-v3-{signature}.bin")
+}
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
@@ -70,7 +89,7 @@ fn pack_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACK").is_none_or(|v| v != "0"))
 }
 
-/// Read-only memory-mapped snapshot of `shaders-pack.bin` at startup.
+/// Read-only memory-mapped snapshot of the active packed store at startup.
 #[cfg(windows)]
 struct MappedRead {
     at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
@@ -132,8 +151,8 @@ impl Drop for MappedRead {
     }
 }
 
-/// Single append-only packed file storing encoded `VSH2` shaders:
-/// `[key: 32 bytes][len: u32 LE][payload: len bytes]`.
+/// Architecture/policy-isolated append-only packed file: ABI header, then
+/// encoded `VSH2` shaders as `[key: 32 bytes][len: u32 LE][payload: len bytes]`.
 ///
 /// Eliminates tens of thousands of individual NTFS file opens/renames (and
 /// per-file Windows Defender scans) during `victory shaders`, `victory warm`,
@@ -148,20 +167,35 @@ struct ShaderPack {
 
 impl ShaderPack {
     fn open(dir: &Path) -> std::io::Result<Self> {
-        let path = dir.join(PACK_FILE);
-        let writer_file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let reader = File::open(&path)?;
+        let path = dir.join(pack_file(victory_shader::emit::wave_policy_key()));
+        // Separate ABI filename + validated header: never scan/promote an old
+        // RDNA 3 pack. Per-record build keys still include actual architecture.
+        let writer_file = match OpenOptions::new().create_new(true).append(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(PACK_HEADER)?;
+                file.sync_data()?;
+                file
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new().append(true).open(&path)?,
+            Err(e) => return Err(e),
+        };
+        let mut reader = File::open(&path)?;
+        let mut header = [0u8; PACK_HEADER.len()];
+        reader.read_exact(&mut header)?;
+        if &header != PACK_HEADER {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "incompatible shader pack ABI; old pack is not used"));
+        }
         let file_len = reader.metadata()?.len();
 
         #[cfg(windows)]
         let mapped = MappedRead::open(&path);
 
         let mut index = HashMap::new();
-        let mut valid_end = 0u64;
+        let mut valid_end = PACK_HEADER.len() as u64;
         #[cfg(windows)]
         let scanned_mapped = if let Some(ref m) = mapped {
             let data = m.bytes();
-            let mut at = 0usize;
+            let mut at = PACK_HEADER.len();
             while at + 36 <= data.len() {
                 let len = u32::from_le_bytes([data[at + 32], data[at + 33], data[at + 34], data[at + 35]]) as usize;
                 let payload_start = at + 36;
@@ -185,7 +219,8 @@ impl ShaderPack {
         if !scanned_mapped && file_len > 0 {
             use std::io::{BufReader, Read};
             let mut r = BufReader::new(File::open(&path)?);
-            let mut at = 0u64;
+            r.seek(SeekFrom::Start(PACK_HEADER.len() as u64))?;
+            let mut at = PACK_HEADER.len() as u64;
             let mut hdr = [0u8; 36];
             while r.read_exact(&mut hdr).is_ok() {
                 let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
@@ -208,8 +243,10 @@ impl ShaderPack {
         // we only truncate when we hold no mapped view past `valid_end`).
         let eof = file_len.max(valid_end);
         tracing::info!(
-            entries = index.len(),
+            indexed_entries = index.len(),
             bytes = file_len,
+            path = %path.display(),
+            abi = "RDNA2/cache-v3 (indexed entries are not cache hits)",
             "packed shader cache ready"
         );
         Ok(Self {
@@ -367,7 +404,7 @@ impl ShaderPack {
 /// deterministically) so NVIDIA warm workers can prime `static-samplers.txt`
 /// before compiling pipelines on a fresh machine.
 pub(crate) fn collect_packed_static_samplers() -> Vec<StaticSampler> {
-    PACK.get().map_or_else(Vec::new, ShaderPack::collect_static_samplers)
+    pack().map_or_else(Vec::new, ShaderPack::collect_static_samplers)
 }
 
 /// Keeps translated shaders in `dir` from now on.
@@ -378,12 +415,7 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
             if pack_enabled() {
-                match ShaderPack::open(&dir) {
-                    Ok(pack) => {
-                        let _ = PACK.set(pack);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "packed shader cache unavailable; using loose files"),
-                }
+                let _ = PACK_DIR.set(dir);
             }
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
@@ -498,6 +530,7 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    hash.update(victory_shader::emit::architecture::CACHE_ABI);
     hash.update(&victory_shader::emit::wave_policy_key());
     // Device-dependent effective switches hashed dynamically after host probe
     // so `VICTORY_NVIDIA` and `Native16BitShaderOpsSupported` never cause
@@ -538,7 +571,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     let shader = match CACHE.get() {
-        Some(cache) => cached_with_pack(cache, PACK.get(), &build(), SOURCE, container, translate, true)?,
+        Some(cache) => {
+            let build = build();
+            cached_with_pack(cache, pack(), &build, SOURCE, container, translate, true)?
+        },
         None => translate(container)?,
     };
     #[cfg(windows)]
@@ -686,7 +722,10 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
         }
     }
     match CACHE.get() {
-        Some(cache) => cached_with_pack(cache, PACK.get(), &mask_key(build(), mask), SOURCE, container, translate, refresh_in_runs()),
+        Some(cache) => {
+            let build = mask_key(build(), mask);
+            cached_with_pack(cache, pack(), &build, SOURCE, container, translate, refresh_in_runs())
+        },
         None => translate(container),
     }
 }
@@ -1138,6 +1177,32 @@ mod tests {
             }
         }
         files
+    }
+
+    #[test]
+    fn packed_store_names_include_architecture_and_wave_policy() {
+        let rdna2 = [b'R', b'D', b'N', b'A', 3, 2, 64, 1];
+        let mut rdna3 = rdna2;
+        rdna3[5] = 3;
+        let mut strict = rdna2;
+        strict[7] = 0;
+        assert_ne!(pack_file(rdna2), pack_file(rdna3));
+        assert_ne!(pack_file(rdna2), pack_file(strict));
+        assert_ne!(pack_file(rdna2), "shaders-pack.bin");
+    }
+
+    #[test]
+    fn packed_store_ignores_legacy_and_rejects_bad_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("shaders-pack.bin");
+        std::fs::write(&legacy, b"old RDNA3 pack").unwrap();
+        let pack = ShaderPack::open(dir.path()).unwrap();
+        assert!(pack.index.read().unwrap().is_empty());
+        drop(pack);
+        assert_eq!(std::fs::read(legacy).unwrap(), b"old RDNA3 pack");
+        let path = dir.path().join(pack_file(victory_shader::emit::wave_policy_key()));
+        std::fs::write(&path, b"wrong-header!!!!\0").unwrap();
+        assert!(ShaderPack::open(dir.path()).is_err());
     }
 
     #[test]

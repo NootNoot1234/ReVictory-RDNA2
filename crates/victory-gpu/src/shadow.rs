@@ -2181,8 +2181,8 @@ fn spin(there: impl Fn() -> bool) {
     SPINNING.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// How many threads are kept for [`wide`]: a quarter of the logical
-/// processors, 1 to 6 (6 on a 16-core part with SMT), or
+/// How many threads are kept for [`wide`]: a sixth of the logical
+/// processors, 1 to 4, or
 /// `VICTORY_WIDE_THREADS=<n>` (1 to 31). They are shared by a submission's
 /// refreshes, the plan made beside it, the snapshots and the compares after
 /// the card, and are kept on the fast cores with the submitting thread.
@@ -2670,19 +2670,19 @@ mod wide_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A quarter of the processors, 1 to 6, unless `VICTORY_WIDE_THREADS`
+    /// A sixth of the processors, 1 to 4, unless `VICTORY_WIDE_THREADS`
     /// gives a number (at most 31; 0 and words are ignored).
     #[test]
-    fn helpers_are_a_quarter_of_the_processors_or_as_asked() {
-        assert_eq!(wide_threads_for(None, Some(32)), 6);
-        assert_eq!(wide_threads_for(None, Some(16)), 4);
+    fn helpers_follow_the_shared_budget_or_as_asked() {
+        assert_eq!(wide_threads_for(None, Some(32)), 4);
+        assert_eq!(wide_threads_for(None, Some(16)), 2);
         assert_eq!(wide_threads_for(None, Some(4)), 1);
         assert_eq!(wide_threads_for(None, None), 1);
         assert_eq!(wide_threads_for(Some("12"), Some(32)), 12);
         assert_eq!(wide_threads_for(Some(" 10 "), Some(32)), 10);
         assert_eq!(wide_threads_for(Some("64"), Some(32)), 31);
-        assert_eq!(wide_threads_for(Some("0"), Some(32)), 6);
-        assert_eq!(wide_threads_for(Some("many"), Some(32)), 6);
+        assert_eq!(wide_threads_for(Some("0"), Some(32)), 4);
+        assert_eq!(wide_threads_for(Some("many"), Some(32)), 4);
     }
 
     /// Every job runs once, however many there are, and `wide` returns

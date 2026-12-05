@@ -53,8 +53,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\rx6000-settings.ps
   低压力程序保持 Wave64；跨半波/LDS 程序保持原生 Wave64，不套用 RDNA 3 双发射假设。
 - 新缓存键包含架构和波策略版本；从 RDNA 3 切换后首次重建是正常现象。
 - AVX-512 仅用于局部目标特性函数，并经运行时检测；空间剔除同时检查 AVX2/FMA 尾部路径。
-- Auto 列表/辅助线程：6 逻辑核 **3/1**，8 核 **4/2**，12 核 **6/3**，14 核 **7/3**，
-  16 核 **8/4**，24+ 核最高 **12/6**。实验性列表拆分和提交核心隔离始终默认关闭。
+- Auto 列表/辅助线程：6 逻辑核 **2/1**，8 核 **2/1**，12 核 **4/2**，14 核 **4/2**，
+  16 核 **5/2**，24+ 核最高 **8/4**。实验性列表拆分和提交核心隔离始终默认关闭。
 - BAR admission 仍位于显存驻留线下；4 MiB 根视图跨界修复默认开启（1024 KiB reach）。
 
 ## DLSS 5 Neural（高级实验功能）
@@ -79,3 +79,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\rx6000-settings.ps1
 感谢 **VGLALALA/ReVictory-RDNA3**、**ReTerryDavis/ReVIctory**、**Marvisak/VIctory**。
 工程代码遵循 [GPL-3.0](LICENSE)，第三方 SDK 和外部桥接保留各自许可证。
 [历史调优记录](docs/my-pc/README.md) 仅供溯源，不代表当前 RX 6000 建议。
+
+首次运行崩溃的缓存隔离、逐线程 PSO 日志和测试限制见 [后续报告](docs/rdna2-first-run.md)。

@@ -329,7 +329,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -936,7 +936,8 @@ fn workers() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .map(|n| n.min(64))
+        .unwrap_or_else(|| victory_core::workers::auto_storage_workers(std::thread::available_parallelism().map_or(4, |n| n.get())))
 }
 
 /// Whether the workers run below normal priority (`VICTORY_DSTORAGE_PRIORITY=below`).

@@ -472,6 +472,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(fast_math());
     out.push(u8::from(wave32_relax()));
+    out.extend_from_slice(architecture::CACHE_ABI);
     out.extend_from_slice(&wave_policy_key());
     out.push(u8::from(native_fp16()));
     out.push(u8::from(lower::mesh_split_on()));

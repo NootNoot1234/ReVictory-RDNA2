@@ -17,6 +17,7 @@
 # Local developer notes (kept locally only, not tracked in the repository)
 /docs/*
 !/docs/rdna2-port.md
+!/docs/rdna2-first-run.md
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/

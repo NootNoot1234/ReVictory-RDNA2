@@ -1002,10 +1002,12 @@ pub(crate) fn log_removal_context() {
         return;
     }
     SAID.call_once(|| {
+        victory_core::last_words::note(format_args!("DEVICE REMOVED: collecting active PSO calls and DRED; inspect unmatched per-thread BEGIN records"));
         tracing::error!("when the host device went: {}", removal_context());
         if dred_any() {
             let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
             tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+            victory_core::last_words::note(format_args!("DRED summary{}", if data.is_empty() { "; none" } else { &data }));
         }
     });
 }
@@ -1316,7 +1318,7 @@ fn create() -> windows::core::Result<Host> {
         }
         let architecture = victory_shader::emit::host::architecture(&device);
         victory_shader::emit::set_host_architecture(architecture);
-        tracing::info!(?architecture, "shader wave policy (RDNA 2: >=64 guest VGPRs, no LDS/cross-half)");
+        tracing::info!(?architecture, policy = format_args!("{:02x?}", victory_shader::emit::wave_policy_key()), relaxation = victory_shader::emit::wave32_relax(), "shader wave policy (RDNA 2: >=64 guest VGPRs, no LDS/cross-half)");
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -2359,12 +2361,12 @@ pub(crate) fn dred_any() -> bool {
 }
 
 /// Whether only the faulting address of a removed device is kept
-/// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// (`VICTORY_D3D12_DRED=faults`), also in release builds: no breadcrumbs,
+/// markers or per-command texts. Explicit opt-in, not GPU-based validation.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
     })
 }
 

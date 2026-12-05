@@ -272,8 +272,8 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     # Same bounded Auto policy as victory_core::workers::auto_workers.
     $logical = [Environment]::ProcessorCount
-    $settings.VICTORY_THIN_THREADS = [string][Math]::Min(12, [Math]::Max(1, [int][Math]::Floor($logical / 2)))
-    $settings.VICTORY_WIDE_THREADS = [string][Math]::Min(6, [Math]::Max(1, [int][Math]::Floor($logical / 4)))
+    $settings.VICTORY_THIN_THREADS = [string][Math]::Min(8, [Math]::Max(1, [int][Math]::Floor($logical / 3)))
+    $settings.VICTORY_WIDE_THREADS = [string][Math]::Min(4, [Math]::Max(1, [int][Math]::Floor($logical / 6)))
     $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
