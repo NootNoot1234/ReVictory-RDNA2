@@ -57,6 +57,22 @@ PR, not from pretending the old logs were available.
    min3/max3 and integer min3/max3 cases to remain executable. This is not
    a translator-output change and does not invalidate valid cache-v3 entries.
 
+4. **Parallel native barrier-test stall:** the default suite's diagnostic
+   run identified `list::groups::gpu::a_planned_global_barrier_orders_compute_passes`
+   as exceeding 60 seconds while the all-features serial suite passed. A
+   subsequent investigation run also stalled and was canceled, so this does
+   not establish the exact blocked native call or a production barrier bug.
+   Both native barrier fixtures now execute their unchanged test bodies in
+   private test processes, avoiding interference from unrelated device/runtime
+   setup in the parallel suite. The parent selects the exact named test and
+   requires both a successful exit and one passed test, preventing a renamed
+   or empty child selection from silently succeeding. All compute passes,
+   barrier combinations and physical-GPU assertions remain unchanged; the
+   workspace suite itself still uses its original parallelism. Temporary
+   60-second fail-fast diagnostics and phase annotations were removed before
+   final validation. This is test-fixture isolation, not a claim that the
+   compiler guard provides production process isolation.
+
 ### Additional source review and hardware test notes
 
 - **Coherency/barriers:** `emit/lower/memory.rs::find_coherent` still marks
