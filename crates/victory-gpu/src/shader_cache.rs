@@ -160,9 +160,59 @@ impl Drop for MappedRead {
 struct ShaderPack {
     #[cfg(windows)]
     mapped: Option<MappedRead>,
-    reader: File,
+    reader: Mutex<File>,
+    // FlushFileBuffers requires write access beyond an append-only handle.
+    // Never write through this handle: independent offsets would overwrite.
+    sync: File,
     writer: Mutex<(File, u64)>,
     index: RwLock<HashMap<[u8; 32], (u64, u32)>>,
+}
+
+/// OS-level lock: the in-process writer mutex alone cannot serialize a
+/// launcher, warmer and game sharing the pack. Drop also unlocks on errors.
+struct PackLock<'a>(&'a mut File);
+impl<'a> PackLock<'a> {
+    fn new(file: &'a mut File) -> std::io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+impl Drop for PackLock<'_> {
+    fn drop(&mut self) { let _ = self.0.unlock(); }
+}
+
+/// Scan record boundaries, never interpreting an incomplete final record.
+/// Used under the OS lock for both startup and another process's appends.
+fn scan_pack_tail(file: &mut File, mut at: u64, end: u64)
+    -> std::io::Result<(HashMap<[u8; 32], (u64, u32)>, u64)> {
+    let mut found = HashMap::new();
+    if at > end { return Err(std::io::Error::other("shader pack shrank while open")); }
+    file.seek(SeekFrom::Start(at))?;
+    let mut header = [0u8; 36];
+    while end - at >= header.len() as u64 {
+        file.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header[32..].try_into().expect("four bytes"));
+        let payload = at + 36;
+        let Some(next) = payload.checked_add(u64::from(len)).filter(|&n| n <= end) else { break };
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&header[..32]);
+        found.insert(key, (payload, len));
+        file.seek(SeekFrom::Start(next))?;
+        at = next;
+    }
+    Ok((found, at))
+}
+
+fn append_pack_record(file: &mut File, known_end: u64, record: &[u8])
+    -> std::io::Result<(HashMap<[u8; 32], (u64, u32)>, u64, u64)> {
+    let locked = PackLock::new(file)?;
+    let end = locked.0.metadata()?.len();
+    // Import complete records another process appended since our last write.
+    // The EOF query, repair and append must share this same OS lock.
+    let (other, start) = scan_pack_tail(locked.0, known_end, end)?;
+    if start != end { locked.0.set_len(start)?; }
+    locked.0.write_all(record)?;
+    Ok((other, start, start + record.len() as u64))
 }
 
 impl ShaderPack {
@@ -170,25 +220,24 @@ impl ShaderPack {
         let path = dir.join(pack_file(victory_shader::emit::wave_policy_key()));
         // Separate ABI filename + validated header: never scan/promote an old
         // RDNA 3 pack. Per-record build keys still include actual architecture.
-        let writer_file = match OpenOptions::new().create_new(true).append(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(PACK_HEADER)?;
-                file.sync_data()?;
-                file
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new().append(true).open(&path)?,
-            Err(e) => return Err(e),
-        };
-        let mut reader = File::open(&path)?;
+        let mut writer_file = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+        let locked = PackLock::new(&mut writer_file)?;
+        let sync = OpenOptions::new().write(true).open(&path)?;
+        if locked.0.metadata()?.len() == 0 {
+            locked.0.write_all(PACK_HEADER)?;
+            sync.sync_data()?;
+        }
+        locked.0.seek(SeekFrom::Start(0))?;
+        let reader = File::open(&path)?;
         let mut header = [0u8; PACK_HEADER.len()];
-        reader.read_exact(&mut header)?;
+        locked.0.read_exact(&mut header)?;
         if &header != PACK_HEADER {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "incompatible shader pack ABI; old pack is not used"));
         }
-        let file_len = reader.metadata()?.len();
+        let mut file_len = locked.0.metadata()?.len();
 
         #[cfg(windows)]
-        let mapped = MappedRead::open(&path);
+        let mut mapped = MappedRead::open(&path);
 
         let mut index = HashMap::new();
         let mut valid_end = PACK_HEADER.len() as u64;
@@ -216,32 +265,25 @@ impl ShaderPack {
         #[cfg(not(windows))]
         let scanned_mapped = false;
 
-        if !scanned_mapped && file_len > 0 {
-            use std::io::{BufReader, Read};
-            let mut r = BufReader::new(File::open(&path)?);
-            r.seek(SeekFrom::Start(PACK_HEADER.len() as u64))?;
-            let mut at = PACK_HEADER.len() as u64;
-            let mut hdr = [0u8; 36];
-            while r.read_exact(&mut hdr).is_ok() {
-                let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
-                let payload_start = at + 36;
-                let Some(record_end) = payload_start.checked_add(u64::from(len)) else { break };
-                if record_end > file_len || r.seek_relative(i64::from(len)).is_err() {
-                    break;
-                }
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&hdr[..32]);
-                index.insert(key, (payload_start, len));
-                at = record_end;
-            }
-            valid_end = at;
+        if !scanned_mapped {
+            (index, valid_end) = scan_pack_tail(locked.0, PACK_HEADER.len() as u64, file_len)?;
         }
-
-        // Write cursor starts at actual EOF (not `valid_end`, so if a concurrent
-        // process is mid-append we never overwrite it; if the tail is torn, new
-        // records appended after EOF are fine or wait — on single-process open
-        // we only truncate when we hold no mapped view past `valid_end`).
-        let eof = file_len.max(valid_end);
+        if valid_end != file_len {
+            // Appending behind a torn tail makes every future record invisible
+            // on restart. Unmap our snapshot before repair; if another process
+            // still maps it and Windows refuses truncation, fail closed to the
+            // loose cache instead of burying new translations behind damage.
+            #[cfg(windows)]
+            drop(mapped.take());
+            locked.0.set_len(valid_end)?;
+            sync.sync_data()?;
+            tracing::warn!(discarded_bytes = file_len - valid_end, "repaired incomplete shader pack tail");
+            file_len = valid_end;
+            #[cfg(windows)]
+            { mapped = MappedRead::open(&path); }
+        }
+        drop(locked);
+        let eof = valid_end;
         tracing::info!(
             indexed_entries = index.len(),
             bytes = file_len,
@@ -252,7 +294,8 @@ impl ShaderPack {
         Ok(Self {
             #[cfg(windows)]
             mapped,
-            reader,
+            reader: Mutex::new(reader),
+            sync,
             writer: Mutex::new((writer_file, eof)),
             index: RwLock::new(index),
         })
@@ -283,11 +326,15 @@ impl ShaderPack {
     }
 
     fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+        // Only new records outside the startup mapping use this path. Hold
+        // one OS lock for the read so a writer cannot cause LOCK_VIOLATION.
+        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let locked = PackLock::new(&mut reader)?;
         #[cfg(windows)]
         {
             use std::os::windows::fs::FileExt;
             while !dst.is_empty() {
-                let n = self.reader.seek_read(dst, off)?;
+                let n = locked.0.seek_read(dst, off)?;
                 if n == 0 {
                     return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
                 }
@@ -300,7 +347,7 @@ impl ShaderPack {
         {
             use std::os::unix::fs::FileExt;
             while !dst.is_empty() {
-                let n = self.reader.read_at(dst, off)?;
+                let n = locked.0.read_at(dst, off)?;
                 if n == 0 {
                     return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
                 }
@@ -311,22 +358,33 @@ impl ShaderPack {
         }
     }
 
-    fn put(&self, key: [u8; 32], payload: &[u8]) {
-        let Ok(len) = u32::try_from(payload.len()) else { return };
+    fn put(&self, key: [u8; 32], payload: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(payload.len()) else { return false };
         let mut record = Vec::with_capacity(36 + payload.len());
         record.extend_from_slice(&key);
         record.extend_from_slice(&len.to_le_bytes());
         record.extend_from_slice(payload);
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        // Query true EOF before appending so multi-process appends never
-        // desynchronize our recorded offset from the actual file position.
-        let start = w.0.metadata().map_or(w.1, |m| m.len());
-        if w.0.write_all(&record).is_ok() {
-            let payload_off = start + 36;
-            w.1 = start + record.len() as u64;
-            drop(w);
-            self.index.write().unwrap_or_else(|e| e.into_inner()).insert(key, (payload_off, len));
+        let known_end = w.1;
+        let result = append_pack_record(&mut w.0, known_end, &record);
+        match result {
+            Ok((other, start, end)) => {
+                w.1 = end;
+                let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+                index.extend(other);
+                index.insert(key, (start + 36, len));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "shader pack append failed; retaining translation in loose cache");
+                false
+            }
         }
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync.sync_data()
     }
 
     /// Scans all entries in the packed shader cache and returns every unique
@@ -419,6 +477,14 @@ pub fn use_shader_cache(dir: PathBuf) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
+    }
+}
+
+/// Synchronize an already opened pack at normal shutdown. Do not initialize
+/// the host/pack here: shutdown must not start a new translation/cache probe.
+pub(crate) fn flush() {
+    if let Some(Some(pack)) = PACK.get() && let Err(e) = pack.flush() {
+        victory_core::last_words::note(format_args!("shader pack flush failed: {e}"));
     }
 }
 
@@ -833,13 +899,13 @@ fn cached_with_pack(
             && let Some((shader, made_by)) = decode(&raw)
         {
             if made_by == source.as_bytes() {
-                pack.put(key, &raw);
+                let _ = pack.put(key, &raw);
                 HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(shader);
             }
             STALE.fetch_add(1, Ordering::Relaxed);
             if !refresh {
-                pack.put(key, &raw);
+                let _ = pack.put(key, &raw);
                 HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(shader);
             }
@@ -850,7 +916,14 @@ fn cached_with_pack(
     // 3. Cache miss (or refresh of stale entry): translate once and append to pack.
     let shader = translate(container)?;
     let encoded = encode(&shader, source);
-    pack.put(key, &encoded);
+    if !pack.put(key, &encoded) {
+        let input = [&build[..], container].concat();
+        let converter = Translate { translate: &translate, source, ran: AtomicBool::new(false) };
+        let key = CacheKey::new(&converter, &input);
+        if let Err(e) = cache.store(&key, &encoded) {
+            tracing::warn!(error = %e, "could not persist shader translation in loose cache either");
+        }
+    }
     if let Some(prev) = old {
         REFRESHED.fetch_add(1, Ordering::Relaxed);
         if prev != shader {
@@ -1189,6 +1262,76 @@ mod tests {
         assert_ne!(pack_file(rdna2), pack_file(rdna3));
         assert_ne!(pack_file(rdna2), pack_file(strict));
         assert_ne!(pack_file(rdna2), "shaders-pack.bin");
+    }
+
+    #[test]
+    fn torn_pack_tail_is_repaired_before_future_appends() {
+        for tail in [vec![0x55; 17], {
+            let mut bytes = vec![0x55; 32];
+            bytes.extend(4096u32.to_le_bytes());
+            bytes.extend([1, 2, 3]); // incomplete payload
+            bytes
+        }] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(pack_file(victory_shader::emit::wave_policy_key()));
+            let encoded = encode(&shader(), "test-build");
+            let pack = ShaderPack::open(dir.path()).unwrap();
+            assert!(pack.put([1; 32], &encoded));
+            drop(pack); // release the Windows mapping before repair
+            let valid_len = std::fs::metadata(&path).unwrap().len();
+            OpenOptions::new().append(true).open(&path).unwrap().write_all(&tail).unwrap();
+            let pack = ShaderPack::open(dir.path()).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_len);
+            assert!(pack.get_decoded(&[1; 32]).is_some());
+            assert!(pack.put([2; 32], &encoded));
+            pack.flush().unwrap();
+            drop(pack);
+            let reopened = ShaderPack::open(dir.path()).unwrap();
+            assert!(reopened.get_decoded(&[1; 32]).is_some());
+            assert!(reopened.get_decoded(&[2; 32]).is_some());
+        }
+    }
+
+    #[test]
+    fn independent_pack_handles_append_without_burying_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ShaderPack::open(dir.path()).unwrap();
+        let second = ShaderPack::open(dir.path()).unwrap();
+        let encoded = encode(&shader(), "test-build");
+        std::thread::scope(|scope| {
+            let encoded = &encoded;
+            let a = &first;
+            let b = &second;
+            let first = scope.spawn(move || { for key in 0u8..32 { assert!(a.put([key; 32], encoded)); } });
+            let second = scope.spawn(move || { for key in 32u8..64 { assert!(b.put([key; 32], encoded)); } });
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        drop((first, second));
+        let reopened = ShaderPack::open(dir.path()).unwrap();
+        for key in 0u8..64 { assert!(reopened.get_decoded(&[key; 32]).is_some(), "{key}"); }
+    }
+
+    #[test]
+    fn failed_pack_write_persists_loose_without_translating_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let pack = ShaderPack::open(dir.path()).unwrap();
+        let path = dir.path().join(pack_file(victory_shader::emit::wave_policy_key()));
+        // Inject a write failure without mutating any process environment.
+        pack.writer.lock().unwrap().0 = File::open(path).unwrap();
+        let build = [97; 32];
+        let container = b"pack write failure regression";
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let made = cached_with_pack(&cache, Some(&pack), &build, "test-build", container, translate, false).unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        let cached = cached_with_pack(&cache, None, &build, "test-build", container,
+            |_: &[u8]| panic!("loose fallback should already be persisted"), false).unwrap();
+        assert_eq!(made, cached);
     }
 
     #[test]

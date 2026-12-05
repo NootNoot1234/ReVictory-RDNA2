@@ -46,6 +46,13 @@ pub fn breadcrumb(args: std::fmt::Arguments<'_>) {
     eprintln!("{args}");
 }
 
+/// Flush preopened run/crash-log handles on normal exit, independently of
+/// VICTORY_COMPILE_SYNC. No allocation or tracing lock is taken here.
+pub fn flush() {
+    #[cfg(windows)]
+    imp::flush();
+}
+
 /// Opens the files [`note`] writes to (`VICTORY_LOG_FILE` and `crash_log`),
 /// commits the reserve [`out_of_memory`] gives back, and installs the
 /// exception and console handlers. Call once, early.
@@ -104,7 +111,7 @@ mod imp {
     use std::fmt::Write as _;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
     use windows_sys::Win32::Foundation::{
         EXCEPTION_STACK_OVERFLOW, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_NO_MEMORY,
     };
@@ -138,6 +145,7 @@ mod imp {
     /// Never write through them: append-only handles keep concurrent writes
     /// from replacing each other's bytes at independent file offsets.
     static SYNC_FILES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    static SYNC_EACH_RECORD: AtomicBool = AtomicBool::new(false);
     /// The committed reserve given back at the first failure (0: none).
     static RESERVE: AtomicUsize = AtomicUsize::new(0);
     /// Its bytes (`VICTORY_RESERVE_MB`, 64 by default; 0: none).
@@ -168,15 +176,25 @@ mod imp {
         }
     }
 
+    pub(super) fn flush() {
+        for handle in &SYNC_FILES {
+            let handle = handle.load(Relaxed);
+            if handle != 0 {
+                // SAFETY: preopened GENERIC_WRITE handle, kept alive.
+                unsafe { FlushFileBuffers(handle as HANDLE) };
+            }
+        }
+    }
+
     pub(super) fn init(crash_log: Option<&Path>) {
-        let sync = std::env::var_os("VICTORY_COMPILE_SYNC").is_some_and(|v| v == "1");
+        SYNC_EACH_RECORD.store(std::env::var_os("VICTORY_COMPILE_SYNC").is_some_and(|v| v == "1"), Relaxed);
         if let Some(log) = std::env::var_os("VICTORY_LOG_FILE").filter(|v| !v.is_empty()) {
             FILES[0].store(open_file(Path::new(&log), FILE_APPEND_DATA), Relaxed);
-            if sync { SYNC_FILES[0].store(open_file(Path::new(&log), GENERIC_WRITE), Relaxed); }
+            SYNC_FILES[0].store(open_file(Path::new(&log), GENERIC_WRITE), Relaxed);
         }
         if let Some(crash) = crash_log {
             FILES[1].store(open_file(crash, FILE_APPEND_DATA), Relaxed);
-            if sync { SYNC_FILES[1].store(open_file(crash, GENERIC_WRITE), Relaxed); }
+            SYNC_FILES[1].store(open_file(crash, GENERIC_WRITE), Relaxed);
         }
         let mb = std::env::var("VICTORY_RESERVE_MB")
             .ok()
@@ -246,7 +264,7 @@ mod imp {
         for (file, sync) in FILES.iter().zip(SYNC_FILES.iter()) {
             write_all(file.load(Relaxed), line.as_bytes());
             let flush = sync.load(Relaxed);
-            if flush != 0 {
+            if flush != 0 && SYNC_EACH_RECORD.load(Relaxed) {
                 // SAFETY: a GENERIC_WRITE flush-only handle, kept open.
                 unsafe { FlushFileBuffers(flush as HANDLE) };
             }
@@ -407,6 +425,7 @@ mod tests {
         super::note(format_args!("a note {}", 7));
         let first = super::out_of_memory(12345);
         let second = super::out_of_memory(678);
+        super::flush();
         let text = std::fs::read_to_string(&crash).unwrap();
         assert!(
             text.contains("ERROR victory_core::last_words: a note 7\n"),

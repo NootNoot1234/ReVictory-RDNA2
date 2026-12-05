@@ -35,6 +35,12 @@ use crate::{HleModule, hle_export};
 mod legacy;
 mod soft;
 
+/// Stop background page-mapping workers during final process cleanup.
+/// Faults still map synchronously until the process ends.
+pub fn shutdown_workers(timeout: std::time::Duration) -> usize {
+    soft::shutdown_workers(timeout)
+}
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).

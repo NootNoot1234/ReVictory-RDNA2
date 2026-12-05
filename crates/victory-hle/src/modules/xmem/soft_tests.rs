@@ -1362,3 +1362,81 @@ fn the_titles_maps_into_its_pool_are_mapped_when_touched() {
     assert!(title_maps(&[(pool, 0)]));
     assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
 }
+
+#[test]
+fn read_ahead_default_is_bounded_and_can_be_disabled() {
+    assert_eq!(ahead_count(None), 8);
+    assert_eq!(ahead_count(Some("invalid")), 8);
+    assert_eq!(ahead_count(Some(" 0 ")), 0);
+    assert_eq!(ahead_count(Some("64")), 64);
+    assert_eq!(ahead_count(Some("999")), 64);
+}
+
+#[test]
+fn read_ahead_continues_after_consuming_a_whole_window() {
+    if off() { return; }
+    let _alone = alone();
+    let _aside = Aside::of(2);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AHEAD_IN_TEST.set(None);
+            LAST_AHEAD.set(0);
+            LAST_FAULT.set(0);
+        }
+    }
+    let _reset = Reset;
+    AHEAD_IN_TEST.set(Some(ahead_count(None)));
+    LAST_AHEAD.set(0);
+    LAST_FAULT.set(0);
+    let pages = allocate(24);
+    let cpu = reserve(25); // final placeholder must never be prefetched
+    scatter(cpu, &pages);
+    let touch = |k: usize| {
+        // SAFETY: the test mapped 24 valid physical pages into this range.
+        unsafe { word(cpu + k * PAGE).read_volatile() }
+    };
+    touch(0);
+    touch(1);
+    assert!(within(|| (0..=9).all(|k| mapped_at(cpu + k * PAGE) == Some(true))));
+    for k in 2..=9 { touch(k); }
+    touch(10); // not adjacent to the previous fault (1), but to its frontier (9)
+    assert!(within(|| (11..=18).all(|k| mapped_at(cpu + k * PAGE) == Some(true))));
+    for k in 11..=18 { touch(k); }
+    touch(19);
+    assert!(within(|| (20..24).all(|k| mapped_at(cpu + k * PAGE) == Some(true))));
+    assert_eq!(mapped_at(cpu + 24 * PAGE), None);
+    scatter(cpu, &[0; 24]);
+    settled();
+    assert_eq!(XMemFreePhysicalPages(24, pages.as_ptr()), 1);
+}
+
+#[test]
+fn read_ahead_stops_at_a_hole_busy_or_mapped_page() {
+    if off() { return; }
+    let _alone = alone();
+    let _aside = Aside::of(2);
+    let pages = allocate(3);
+    let cpu = reserve(3);
+    scatter(cpu, &pages);
+    let mut entries: BTreeMap<usize, Entry> = {
+        let table = table();
+        (0..3).map(|i| {
+            let at = cpu + i * PAGE;
+            let slice = table.get(&at).unwrap().slice.clone();
+            (at, Entry { slice, mapped: false, own: false, busy: false })
+        }).collect()
+    };
+    assert_eq!(ahead_pages(&entries, cpu, 8), [cpu + PAGE, cpu + 2 * PAGE]);
+    entries.get_mut(&(cpu + PAGE)).unwrap().busy = true;
+    assert!(ahead_pages(&entries, cpu, 8).is_empty());
+    entries.get_mut(&(cpu + PAGE)).unwrap().busy = false;
+    entries.get_mut(&(cpu + PAGE)).unwrap().mapped = true;
+    assert!(ahead_pages(&entries, cpu, 8).is_empty());
+    entries.remove(&(cpu + PAGE));
+    assert!(ahead_pages(&entries, cpu, 8).is_empty()); // cannot jump the gap
+    drop(entries);
+    scatter(cpu, &[0; 3]);
+    settled();
+    assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+}

@@ -57,17 +57,24 @@ pub fn set_host_architecture(arch: GpuArchitecture) {
     ARCH.store(arch as u32, Ordering::Relaxed);
 }
 
-/// Explicit ISA override for offline translation; unknown values disable
-/// relaxation rather than silently selecting a different architecture.
+/// An offline ISA hint must never override an identified physical adapter.
+/// Otherwise a stale gfx1100 environment on Navi 21 silently enables the
+/// RDNA3 low-VGPR relaxation policy and selects the wrong cache namespace.
+fn architecture_for(detected: GpuArchitecture, offline: Option<&str>) -> GpuArchitecture {
+    if detected != GpuArchitecture::Unknown { return detected; }
+    offline.map(GpuArchitecture::from_gfx).unwrap_or(GpuArchitecture::Unknown)
+}
+
+/// The detected architecture wins. VICTORY_GPU_ARCH is only a hint when
+/// there is no identified host; unknown hints keep relaxation disabled.
 pub fn host_architecture() -> GpuArchitecture {
-    if let Ok(gfx) = std::env::var("VICTORY_GPU_ARCH") {
-        return GpuArchitecture::from_gfx(&gfx);
-    }
-    match ARCH.load(Ordering::Relaxed) {
+    let detected = match ARCH.load(Ordering::Relaxed) {
         2 => GpuArchitecture::Rdna2,
         3 => GpuArchitecture::Rdna3,
         _ => GpuArchitecture::Unknown,
-    }
+    };
+    if detected != GpuArchitecture::Unknown { return detected; }
+    architecture_for(detected, std::env::var("VICTORY_GPU_ARCH").ok().as_deref())
 }
 
 /// Shared by online/offline shader caches. Bump when thresholds change.
@@ -83,6 +90,16 @@ fn policy_key(arch: GpuArchitecture, enabled: bool) -> [u8; 8] {
 mod tests {
     use super::GpuArchitecture::*;
     use super::GpuArchitecture;
+
+    #[test]
+    fn offline_hint_cannot_spoof_a_detected_rdna2_device() {
+        assert_eq!(super::architecture_for(Rdna2, Some("gfx1100")), Rdna2);
+        assert_eq!(super::architecture_for(Rdna2, Some("invalid")), Rdna2);
+        assert_eq!(super::architecture_for(Rdna3, Some("gfx1030")), Rdna3);
+        assert_eq!(super::architecture_for(Unknown, Some("gfx1030")), Rdna2);
+        assert_eq!(super::architecture_for(Unknown, Some("invalid")), Unknown);
+        assert_eq!(super::architecture_for(Unknown, None), Unknown);
+    }
 
     #[test]
     fn detects_pci_and_isa_without_confusing_vendors() {
@@ -103,6 +120,7 @@ mod tests {
 
     #[test]
     fn cache_policy_isolates_architectures_and_relaxation() {
+        assert_eq!(super::policy_key(Rdna2, true), [0x52, 0x44, 0x4e, 0x41, 3, 2, 64, 1]);
         assert_ne!(super::policy_key(Rdna2, true), super::policy_key(Rdna3, true));
         assert_ne!(super::policy_key(Rdna2, true), super::policy_key(Rdna2, false));
         assert_ne!(super::policy_key(Rdna2, false), super::policy_key(Unknown, false));

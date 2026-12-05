@@ -406,7 +406,12 @@ pub fn run(
     if execute && victory_hle::port_descriptors::on() {
         let size = image.info().size_of_image as usize;
         if recomp_applied.tables_active {
-            victory_hle::port_descriptors::hooked(image.base(), size, victory_loader::descriptor_sites::SITES.len());
+            // SAFETY: image not running; marks live for the whole process.
+            let extra = unsafe { victory_loader::descriptor_sites::apply_extra(
+                image.base(), size, victory_hle::port_descriptors::marks_address(),
+            ) };
+            let extra = extra.iter().filter(|d| **d == victory_loader::descriptor_sites::Hooked::Done).count();
+            victory_hle::port_descriptors::hooked(image.base(), size, victory_loader::descriptor_sites::SITES.len() + extra);
         } else {
             use victory_loader::descriptor_sites::{Hooked, SITES, apply};
             // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -428,7 +433,13 @@ pub fn run(
                 }
                 0
             };
-            victory_hle::port_descriptors::hooked(image.base(), size, patched);
+            let extra = if patched > 0 {
+                // SAFETY: as for the primary hooks; nonmatching bytes are left alone.
+                unsafe { victory_loader::descriptor_sites::apply_extra(
+                    image.base(), size, victory_hle::port_descriptors::marks_address(),
+                ) }.iter().filter(|d| **d == Hooked::Done).count()
+            } else { 0 };
+            victory_hle::port_descriptors::hooked(image.base(), size, patched + extra);
         }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
@@ -577,7 +588,7 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
-    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    victory_loader::set_before_thread_shutdown(finish_runtime);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
@@ -610,6 +621,20 @@ pub fn run(
     victory_recomp::log_summary();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Called by the loader before it ends other threads: locks needed for
+/// cache saving and whole log records must still be releasable here.
+#[cfg(windows)]
+fn finish_runtime() {
+    let maps = victory_hle::modules::xmem::shutdown_workers(std::time::Duration::from_millis(250));
+    let pending = victory_gpu::pipeline::shutdown_workers(std::time::Duration::from_millis(750));
+    tracing::info!(pending_workers = pending, pending_mapping_workers = maps,
+        "process exit: finishing caches and logs");
+    victory_core::logging::shutdown();
+    victory_gpu::pipeline::save_pipeline_cache();
+    victory_core::last_words::breadcrumb(format_args!("SHUTDOWN CRT caches saved"));
+    victory_core::last_words::flush();
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

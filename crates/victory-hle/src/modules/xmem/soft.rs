@@ -523,30 +523,55 @@ pub(super) fn settled() {
 struct Work {
     unmap: VecDeque<usize>,
     map: VecDeque<usize>,
+    map_queued: std::collections::BTreeSet<usize>,
 }
 
-static BESIDE: (Mutex<Work>, Condvar) = (Mutex::new(Work { unmap: VecDeque::new(), map: VecDeque::new() }), Condvar::new());
+static BESIDE: (Mutex<Work>, Condvar) = (Mutex::new(Work {
+    unmap: VecDeque::new(), map: VecDeque::new(), map_queued: std::collections::BTreeSet::new(),
+}), Condvar::new());
 
 /// How many threads unmap and map beside the title. More are no faster: an
 /// unmapping takes the longer the more threads unmap at once (`leave_bench`).
 const BESIDE_THREADS: usize = 2;
+static BESIDE_STOP: AtomicBool = AtomicBool::new(false);
+static BESIDE_WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub(super) fn shutdown_workers(timeout: std::time::Duration) -> usize {
+    {
+        let _queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+        BESIDE_STOP.store(true, Ordering::Release);
+        BESIDE.1.notify_all();
+    }
+    let workers = std::mem::take(&mut *BESIDE_WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let until = std::time::Instant::now() + timeout;
+    while workers.iter().any(|w| !w.is_finished()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut pending = 0;
+    for worker in workers {
+        if worker.is_finished() { let _ = worker.join(); } else { pending += 1; }
+    }
+    pending
+}
 
 fn beside(unmap: &[usize], map: &[usize]) {
-    if unmap.is_empty() && map.is_empty() {
+    if BESIDE_STOP.load(Ordering::Acquire) || (unmap.is_empty() && map.is_empty()) {
         return;
     }
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         for n in 0..BESIDE_THREADS {
-            let _ = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(|| {
+            let worker = std::thread::Builder::new().name(format!("victory-maps-{n}")).spawn(|| {
                 loop {
                     let (at, goes) = {
                         let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
+                            if BESIDE_STOP.load(Ordering::Acquire) { return; }
                             if let Some(at) = queue.unmap.pop_front() {
                                 break (at, true);
                             }
                             if let Some(at) = queue.map.pop_front() {
+                                queue.map_queued.remove(&at);
                                 break (at, false);
                             }
                             queue = BESIDE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -567,11 +592,18 @@ fn beside(unmap: &[usize], map: &[usize]) {
                     }
                 }
             });
+            match worker {
+                Ok(worker) => BESIDE_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(worker),
+                Err(e) => tracing::warn!(error = %e, "could not start a page-mapping worker"),
+            }
         }
     });
     let mut queue = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if BESIDE_STOP.load(Ordering::Acquire) { return; }
     queue.unmap.extend(unmap);
-    queue.map.extend(map);
+    for &at in map {
+        if queue.map_queued.insert(at) { queue.map.push_back(at); }
+    }
     MOST_BESIDE[0].fetch_max(queue.unmap.len() as u64, Ordering::Relaxed);
     MOST_BESIDE[1].fetch_max(queue.map.len() as u64, Ordering::Relaxed);
     drop(queue);
@@ -1574,14 +1606,43 @@ thread_local! {
 static BY_THREAD: Mutex<BTreeMap<u32, [u64; 4]>> = Mutex::new(BTreeMap::new());
 
 /// How many pages after one a thread touched, the one after the page it touched
-/// before, are mapped ahead beside it (`VICTORY_SOFT_AHEAD`, 0; at most 64).
+/// before, are mapped ahead beside it (`VICTORY_SOFT_AHEAD`, 8; 0 disables, at most 64).
 fn ahead() -> usize {
-    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // Other page-table tests intentionally exercise individual faults and
+    // pauses; opt them into speculation explicitly, without process env races.
     #[cfg(test)]
-    if let Some(n) = AHEAD_IN_TEST.get() {
-        return n;
+    { AHEAD_IN_TEST.get().unwrap_or(0) }
+    #[cfg(not(test))]
+    {
+        static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *AHEAD.get_or_init(|| ahead_count(std::env::var("VICTORY_SOFT_AHEAD").ok().as_deref()))
     }
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_SOFT_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0usize).min(64))
+}
+
+fn ahead_count(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).min(64)
+}
+
+thread_local! {
+    // Last speculative frontier, so a sequential reader that consumes the
+    // whole prefetched window continues prefetching at its next fault.
+    static LAST_AHEAD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Only consecutive virtual pages already present in the software table.
+/// Stop at holes or busy/mapped pages. Physical indices need not be
+/// consecutive: scatter mappings are normal. map_now rechecks the current
+/// entry under the table lock before doing any system call.
+fn ahead_pages(table: &BTreeMap<usize, Entry>, page: usize, n: usize) -> Vec<usize> {
+    if !table.contains_key(&page) { return Vec::new(); }
+    let mut next = Vec::new();
+    for i in 1..=n {
+        let Some(at) = i.checked_mul(PAGE).and_then(|offset| page.checked_add(offset)) else { break };
+        let Some(entry) = table.get(&at) else { break };
+        if entry.mapped || entry.busy { break; }
+        next.push(at);
+    }
+    next
 }
 
 #[cfg(test)]
@@ -1606,14 +1667,8 @@ fn touched(page: usize, ns: u64, after: bool) {
     if n == 0 || !after {
         return;
     }
-    let next: Vec<usize> = {
-        let table = table();
-        table
-            .range(page + PAGE..page + (n + 1) * PAGE)
-            .filter(|(_, e)| !e.mapped && !e.busy)
-            .map(|(&at, _)| at)
-            .collect()
-    };
+    let next = ahead_pages(&table(), page, n);
+    LAST_AHEAD.set(next.last().copied().unwrap_or(page));
     beside(&[], &next);
 }
 
@@ -1688,7 +1743,9 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
         count(4, 1);
         let ns = started.elapsed().as_nanos() as u64;
         count(5, ns);
-        let after = LAST_FAULT.replace(page) + PAGE == page;
+        let previous = LAST_FAULT.replace(page);
+        let after = previous.checked_add(PAGE) == Some(page)
+            || LAST_AHEAD.get().checked_add(PAGE) == Some(page);
         touched(page, ns, after);
         let title = title_offset(pc);
         if title.is_some() {

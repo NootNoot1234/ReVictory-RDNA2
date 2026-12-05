@@ -31,16 +31,16 @@ pub const MARKS_LEN: usize = 32;
 
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes.
-pub struct Site {
+pub struct Site<'a> {
     pub window: usize,
     pub store: usize,
     pub len: usize,
-    pub bytes: &'static [u8],
+    pub bytes: &'a [u8],
 }
 
 /// The six record stores of the table fillers (game_scarlett_master.exe
 /// 1.0.2.1, image offsets).
-pub const SITES: [Site; 6] = [
+pub const SITES: [Site<'static>; 6] = [
     // +0x4d9efd0, loop 1: [rcx+rsi]
     Site { window: 0x4d9f04f, store: 10, len: 5, bytes: &[0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6, 0x47, 0x0b, 0x39, 0xc5] },
     // loop 2: [rcx+rsi]
@@ -54,6 +54,79 @@ pub const SITES: [Site; 6] = [
     // loop 3: [r10+r8]
     Site { window: 0x4eeca82, store: 11, len: 6, bytes: &[0x41, 0x81, 0xe2, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02, 0x0f, 0xb6, 0x42, 0x0f, 0x41, 0x39, 0xc6] },
 ];
+
+/// Additional first-writer PCs reported on RX 6800 XT. These are candidates,
+/// not verified static byte windows: the first writer on a guarded 64-KiB
+/// block is not necessarily the writer of the slot found by the fallback.
+pub const EXTRA_STORES: [usize; 2] = [0x18849c, 0x4e9b4e2];
+
+/// Recognize exactly one 256-bit VEX vmovups/vmovdqu store and construct
+/// its effective-address LEA. Never relocate RIP-relative, stack-relative,
+/// register-only, EVEX, or unknown instructions. All other bytes stay put.
+/// Returns (instruction length, LEA bytes). No guessed instruction length.
+fn extra_store(bytes: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let (x, b, vex, op_at) = match *bytes.first()? {
+        0xc5 => (false, false, *bytes.get(1)?, 2),
+        0xc4 => {
+            let p = *bytes.get(1)?;
+            if p & 0x1f != 1 { return None; } // 0F opcode map only
+            let vex = *bytes.get(2)?;
+            if vex & 0x80 != 0 { return None; } // W must be zero
+            (p & 0x40 == 0, p & 0x20 == 0, vex, 3)
+        }
+        _ => return None,
+    };
+    if vex & 0x7c != 0x7c { return None; } // reserved vvvv=1111, L=1
+    let op = *bytes.get(op_at)?;
+    if !matches!((op, vex & 3), (0x11, 0) | (0x7f, 2)) { return None; }
+    let modrm = *bytes.get(op_at + 1)?;
+    let mode = modrm >> 6;
+    let rm = modrm & 7;
+    if mode == 3 || (mode == 0 && rm == 5) { return None; }
+    let mut end = op_at + 2;
+    let mut address = vec![modrm & 0xc7]; // rax destination, same address
+    let mut base = rm;
+    if rm == 4 {
+        let sib = *bytes.get(end)?;
+        end += 1;
+        base = sib & 7;
+        if mode == 0 && base == 5 { return None; } // no base / absolute disp32
+        address.push(sib);
+    }
+    // Stub saves flags/registers on the stack before computing the address.
+    if base == 4 && !b { return None; }
+    let displacement = match mode { 1 => 1, 2 => 4, _ => 0 };
+    address.extend_from_slice(bytes.get(end..end + displacement)?);
+    end += displacement;
+    if end < 5 { return None; } // a rel32 jump must fit in this instruction
+    let mut lea = vec![0x48 | u8::from(x) << 1 | u8::from(b), 0x8d];
+    lea.extend(address);
+    Some((end, lea))
+}
+
+/// Try only the two explicitly named supplemental PCs. A nonmatching
+/// instruction is logged with its bytes and left on the safe scan fallback.
+/// Supplemental failures never disable the six verified primary hooks.
+///
+/// # Safety
+/// Same lifetime/pre-execution requirements as [`apply`].
+pub unsafe fn apply_extra(base: usize, size: usize, marks: usize) -> Vec<Hooked> {
+    EXTRA_STORES.iter().map(|&offset| {
+        if offset.checked_add(15).is_none_or(|end| end > size) {
+            return Hooked::Failed("outside the image");
+        }
+        // SAFETY: 15 bytes within the mapped image, no title thread running.
+        let bytes = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 15) };
+        let Some((len, _)) = extra_store(bytes) else {
+            tracing::warn!(site = format_args!("{offset:#x}"), bytes = ?bytes,
+                "renderer port 2: supplemental writer not a supported record store; left unchanged (need disassembly)");
+            return Hooked::Differs;
+        };
+        let site = Site { window: offset, store: 0, len, bytes: &bytes[..len] };
+        // SAFETY: validated complete instruction, flags and GPRs preserved.
+        unsafe { apply_inner(base, size, marks, &[site], true) }.remove(0)
+    }).collect()
+}
 
 /// `lea rax, [base+index]` for a `vmovups [base+index], ymm0` (VEX, ModRM
 /// 04h with a SIB byte, no displacement, the stack pointer not its base):
@@ -85,9 +158,14 @@ fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
 /// to `at + store.len()`.
 fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     let lea = lea_of(store)?;
+    stub_with_lea(store, &lea, at, to, marks, false)
+}
+
+fn stub_with_lea(store: &[u8], lea: &[u8], at: usize, to: usize, marks: usize, flags: bool) -> Option<Vec<u8>> {
     let mut out = store.to_vec();
+    if flags { out.push(0x9c); } // pushfq: supplemental sites have unknown flag liveness
     out.push(0x50); // push rax
-    out.extend(lea); // lea rax, [base+index]
+    out.extend_from_slice(lea); // lea rax, original effective address
     out.extend([0x52, 0x51]); // push rdx ; push rcx
     out.extend([0x48, 0xba]); // mov rdx, marks
     out.extend((marks as u64).to_le_bytes());
@@ -101,6 +179,7 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
     out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
+    if flags { out.push(0x9d); } // popfq
     let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
     out.extend(back);
     Some(out)
@@ -123,7 +202,12 @@ pub enum Hooked {
 /// # Safety
 /// The image stays mapped and no thread runs its code yet; `marks` stays
 /// valid for as long as the image runs.
-pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> Vec<Hooked> {
+pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site<'_>]) -> Vec<Hooked> {
+    // SAFETY: forwarded caller requirements.
+    unsafe { apply_inner(base, size, marks, sites, false) }
+}
+
+unsafe fn apply_inner(base: usize, size: usize, marks: usize, sites: &[Site<'_>], flags: bool) -> Vec<Hooked> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -149,7 +233,10 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             };
             let to = *place + *used;
             let store = &site.bytes[site.store..site.store + site.len];
-            let (Some(body), Some(jump)) = (stub(store, at, to, marks), crate::console_insn::jump(at, to)) else {
+            let body = if flags {
+                extra_store(store).and_then(|(_, lea)| stub_with_lea(store, &lea, at, to, marks, true))
+            } else { stub(store, at, to, marks) };
+            let (Some(body), Some(jump)) = (body, crate::console_insn::jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
             if *used + body.len() > crate::console_insn::STUBS_LEN {
@@ -161,6 +248,8 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             // which nothing runs either.
             unsafe {
                 std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+                // Make generated code visible before publishing the branch.
+                FlushInstructionCache(GetCurrentProcess(), to as *const _, body.len());
                 if VirtualProtect(at as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                     return Hooked::Failed("Windows would not make it writable");
                 }
@@ -186,6 +275,31 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplemental_store_decoder_preserves_addressing_and_rejects_guesses() {
+        // ymm0 -> [rcx+rsi], as in the verified table fillers.
+        assert_eq!(extra_store(&[0xc5, 0xfc, 0x11, 0x04, 0x31]),
+            Some((5, vec![0x48, 0x8d, 0x04, 0x31])));
+        // vmovdqu ymm0 -> [r9+r8+32], including extended base/index and disp8.
+        assert_eq!(extra_store(&[0xc4, 0x81, 0x7e, 0x7f, 0x44, 0x01, 0x20]),
+            Some((7, vec![0x4b, 0x8d, 0x44, 0x01, 0x20])));
+        for bad in [
+            &[0xc5, 0xfc, 0x10, 0x04, 0x31][..], // load, not store
+            &[0xc5, 0xf8, 0x11, 0x04, 0x31], // xmm, not whole record
+            &[0xc5, 0xfc, 0x11, 0x04, 0x24], // rsp-relative
+            &[0xc5, 0xfc, 0x11, 0x05, 0, 0, 0, 0], // RIP-relative
+            &[0xc5, 0xfc, 0x11, 0xc0], // register only
+            &[0xc5, 0xfc, 0x11, 0x44], // truncated SIB/disp
+            &[0xf3, 0xa4], // memcpy rep movsb is not a record store
+        ] { assert!(extra_store(bad).is_none(), "{bad:x?}"); }
+        let store = [0xc5, 0xfc, 0x11, 0x04, 0x31];
+        let (_, lea) = extra_store(&store).unwrap();
+        let code = stub_with_lea(&store, &lea, 0x1000, 0x2000, 0x3000, true).unwrap();
+        assert_eq!(&code[..6], &[0xc5, 0xfc, 0x11, 0x04, 0x31, 0x9c]);
+        assert_eq!(code[code.len() - 6], 0x9d); // popfq just before jmp back
+        assert_eq!(EXTRA_STORES, [0x18849c, 0x4e9b4e2]);
+    }
 
     #[test]
     fn the_sites_lea_their_stores_address() {
@@ -217,6 +331,49 @@ mod tests {
         len: u64,
         slots: *mut u8,
         chunks: *mut u8,
+    }
+
+    #[test]
+    fn supplemental_trampoline_keeps_flags_and_marks_the_written_record() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
+        // Windows ABI: rcx = heap, rdx = source. Capture EFLAGS around the
+        // hooked store and return their XOR (zero only if flags survived).
+        let mut code = vec![0xc5, 0xfc, 0x10, 0x02, 0x31, 0xc0, 0xf9, 0x9c, 0x41, 0x58];
+        let at = code.len();
+        let store = [0xc5, 0xfc, 0x11, 0x41, 0x20]; // vmovups [rcx+32], ymm0
+        code.extend(store);
+        code.extend([0x9c, 0x41, 0x59, 0x4d, 0x31, 0xc8, 0x4c, 0x89, 0xc0, 0xc5, 0xf8, 0x77, 0xc3]);
+        let record: Vec<u8> = (1..=32).collect();
+        let mut heap = [0u8; 64];
+        let mut slots = [0u8; 2];
+        let mut chunks = [0u8; 1];
+        let marks = Marks { start: heap.as_ptr() as u64, len: 64,
+            slots: slots.as_mut_ptr(), chunks: chunks.as_mut_ptr() };
+        // SAFETY: fresh code memory and live record/heap/mark buffers;
+        // patched before execution, no call out from the generated code.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000,
+                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
+            let site = Site { window: at, store: 0, len: store.len(), bytes: &store };
+            assert_eq!(apply_inner(place, 0x10000, &marks as *const _ as usize, &[site], true), [Hooked::Done]);
+            type Run = unsafe extern "system" fn(*mut u8, *const u8) -> u64;
+            let run = std::mem::transmute::<usize, Run>(place);
+            assert_eq!(run(heap.as_mut_ptr(), record.as_ptr()), 0);
+            assert_eq!(&heap[32..], record.as_slice());
+            assert_eq!(slots, [0, 1]);
+            assert_eq!(chunks, [1]);
+            slots[1] = 0;
+            chunks[0] = 0;
+            let mut outside = [0u8; 64];
+            assert_eq!(run(outside.as_mut_ptr(), record.as_ptr()), 0);
+            assert_eq!(&outside[32..], record.as_slice());
+            assert_eq!(slots, [0, 0]);
+            assert_eq!(chunks, [0]);
+        }
     }
 
     /// Each site's window in code of a test's, twice, one copy hooked, both
