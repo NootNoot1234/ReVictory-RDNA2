@@ -73,6 +73,24 @@ PR, not from pretending the old logs were available.
    final validation. This is test-fixture isolation, not a claim that the
    compiler guard provides production process isolation.
 
+5. **Stack-dump fixture versus concurrent loader tests:** retained timeout
+   diagnostics from run `47583932253` showed the default suite had advanced
+   through GPU/HLE into `victory-loader`, then stopped before the stack-dump
+   fixture completed. `stacks.rs::tests::another_threads_stack_unwinds_to_its_start`
+   calls `dump_stacks`, suspending unrelated test workers while native
+   unwinding can consult loader/unwind locks; the same parallel suite loads
+   and unloads a prepared DLL. This is a source-level lock-order hazard, though
+   no native thread dump established the precise blocked lock. Run this
+   fixture in an exact-name child process too, retaining its complete dump,
+   parked-thread handshake and frame/start-address assertions. No test is
+   ignored and the child must actually pass one test. The original CI job
+   timeout is restored; failed/interrupted Cargo output is retained in the
+   runner temp directory and a failure-only report step can annotate it.
+   Production `stacks.rs::frames_of/dump_stacks` are unchanged: arbitrary
+   suspended-thread unwinding can still encounter native locks. A safe
+   capture/resume/snapshot unwinder needs separate design and validation;
+   do not treat optional diagnostic stack dumps as guaranteed nonblocking.
+
 ### Additional source review and hardware test notes
 
 - **Coherency/barriers:** `emit/lower/memory.rs::find_coherent` still marks

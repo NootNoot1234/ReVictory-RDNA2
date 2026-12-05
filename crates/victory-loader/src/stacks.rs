@@ -215,6 +215,25 @@ mod tests {
 
     #[test]
     fn another_threads_stack_unwinds_to_its_start() {
+        // dump_stacks suspends arbitrary threads while consulting native
+        // unwind tables. In a parallel test process another fixture can be
+        // holding loader/unwind locks (e.g. while loading its prepared DLL).
+        // Keep the complete dump and its assertions, but only suspend the
+        // threads of this private fixture, never unrelated test workers.
+        const CHILD: &str = "VICTORY_STACK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none_or(|v| v != "1") {
+            let name = std::thread::current().name().expect("named test thread").to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("start isolated stack-dump test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "isolated {name}: {}\n{stdout}\n{stderr}", output.status);
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let parked = std::thread::spawn(move || {
