@@ -1,6 +1,84 @@
 # RDNA 2 parity, cache integrity and streaming safety audit
 
-## Status and scope
+## Follow-up: build verification and external cache visibility (2026-12-05)
+
+### Blocking build error: already fixed and verified on Windows CI
+
+`apps/victory/Cargo.toml` now declares `victory-gpu.workspace = true`, and
+`Cargo.lock` lists `victory-gpu` in the `victory` package dependencies (commit
+`95b6a6e`, merged through PR #6 as `ba20bc2`). The functions called by
+`apps/victory/src/run.rs::finish_runtime` are public in
+`crates/victory-gpu/src/pipeline.rs`: `shutdown_workers` and
+`save_pipeline_cache`. `victory-pipeline` is the offline conversion/cache crate;
+changing these call sites to that crate would be incorrect. A transitive
+`victory-hle` dependency does not make a crate directly usable by the app.
+
+GitHub Actions run [47573172720](https://github.com/NootNoot1234/ReVictory-RDNA2/actions/runs/47573172720),
+commit `ba20bc21b101225857c152dcce732e6dce772c5a`, Windows job
+[145840439859](https://github.com/NootNoot1234/ReVictory-RDNA2/actions/runs/47573172720/job/145840439859),
+reports successful steps for:
+
+- `tests/rx6000-settings.ps1`
+- `cargo check --workspace --locked`
+- **`cargo build --locked --release -p victory`**
+
+This verifies the already merged dependency fix, not the new source change
+below. The overall run failed: the separate Clippy, default-test and
+diagnostics-test jobs failed. Their annotations only report exit code 1;
+full log download is blocked in this sandbox, so their root causes are not
+established here. Do not interpret the successful release job as all CI green.
+
+Both requested local commands, `cargo build --release -p victory` and
+`cargo build --locked --release -p victory`, were attempted again; both returned
+`cargo: command not found`. No local Rust/Windows/GPU execution is claimed.
+
+### New confirmed hit-rate defect and fix
+
+Path: `crates/victory-gpu/src/shader_cache.rs`.
+Functions: `ShaderPack::get_decoded`, new `ShaderPack::refresh_index`.
+
+A process's pack index was initialized at startup and imported another writer's
+records only during `put`. If an offline warmer completed an unseen shader
+while a game was already running, the game's next lookup missed the existing
+record and translated it again before its own append finally imported it.
+This is an index-visibility defect, not a GFX11 opcode/key mismatch.
+
+On an absent-key lookup, refresh the index from the last complete record under
+the existing writer mutex and OS file lock, then retry lookup. Cached indexed
+hits retain the existing fast path. The refresh does not append or truncate;
+incomplete tails stay at the last complete boundary for later retry or writer
+repair. The index read lock is released before acquiring the writer mutex,
+maintaining the existing writer-to-index lock order. External records beyond
+the startup mapping use the existing locked positional-read path.
+
+Added regression tests (not executed locally):
+
+- `external_pack_append_is_a_hit_without_a_local_write`: two independent pack
+  handles, writer completion followed by reader lookup, panic if translation
+  occurs, and no file-size change from lookup.
+- `lookup_imports_complete_records_but_does_not_truncate_a_partial_tail`:
+  import a complete record before a partial header/payload, leave the file
+  intact, and see the second record once its remaining bytes arrive.
+
+Local validation for this follow-up: TOML/dependency/lockfile ownership checks,
+Rust syntax/UTF-8 parsing, whitespace checks and reverse patch applicability
+passed. An independent on-disk model imported complete external entries,
+left partial headers/payloads untouched and saw later completion. That model
+is not execution of the Rust code or its regression tests.
+
+The new change leaves the cache-v3 ABI, translation key bytes, wave policy,
+optimizer flags and descriptor/barrier semantics unchanged. It cannot prevent
+simultaneous cold translation in separate workers/processes before either has
+published its result; no same-key single-flight guarantee is claimed. It also
+does not refresh an already indexed older same-key record from another writer.
+No zero-stutter or sustained-memory-safety claim follows from this fix.
+
+Ready-to-apply source diff against local commit `95b6a6e`:
+`docs/rdna2-pack-refresh.patch`. The source is already modified locally; do not
+apply the patch again on this working tree. Historical patches below have
+already been merged and should not be reapplied to current main.
+
+## Original audit: status and scope
 
 The successful RX 6800 XT run and the manual exit during `cd5aaf9ca7c2d8ee` translation are user-verified observations. An unfinished `PSO BEGIN` at that exit is **not evidence of a crash**.
 
