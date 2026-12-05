@@ -15,14 +15,14 @@ try {
     foreach ($tier in @(8, 12, 16, 0)) {
         $root = Join-Path $fixture $tier
         $data = Join-Path $root 'data'
-        $home = Join-Path $root 'launcher'
+        $launcherHome = Join-Path $root 'launcher'
         $xmlDir = Join-Path $data 'test-title\storage\settings'
-        New-Item -ItemType Directory -Path $xmlDir, $home -Force | Out-Null
+        New-Item -ItemType Directory -Path $xmlDir, $launcherHome -Force | Out-Null
         $xmlFile = Join-Path $xmlDir 'settings.xml'
         $original = '<settings><lodScale value="1.0"/><smallCullThreshold value="1.0"/><vehicleLodBias value="1.0"/><grassLod value="1.0"/><shadowParticleShadows value="true"/><shadowAlphaTintedShadows value="true"/></settings>'
         [IO.File]::WriteAllText($xmlFile, $original)
-        $launcher = Join-Path $home 'launcher.txt'
-        $overlay = Join-Path $home 'overlay.txt'
+        $launcher = Join-Path $launcherHome 'launcher.txt'
+        $overlay = Join-Path $launcherHome 'overlay.txt'
         # Auto fixture also checks undo of files that did not exist at apply.
         if ($tier -ne 0) {
             [IO.File]::WriteAllText($launcher, "exe=D:\my game\game.exe`nextra=VICTORY_KEEP=7;VICTORY_DLSS5=1;VICTORY_WINDOWS_BAR_MB=4096`n")
@@ -30,7 +30,7 @@ try {
         }
         $ownBefore = if (Test-Path $launcher) { [IO.File]::ReadAllText($launcher) } else { $null }
         $menuBefore = if (Test-Path $overlay) { [IO.File]::ReadAllText($overlay) } else { $null }
-        $argsForScript = @{DataDir=$data; LauncherDir=$home}
+        $argsForScript = @{DataDir=$data; LauncherDir=$launcherHome}
         if ($tier -ne 0) { $argsForScript.VramTier = $tier }
         & $script @argsForScript
         $appliedXml = [IO.File]::ReadAllText($xmlFile)
@@ -62,7 +62,7 @@ try {
     # Invalid XML must fail before any settings files or backups are written.
     [IO.File]::WriteAllText($xmlFile, '<settings/>')
     $failed = $false
-    try { & $script -DataDir $data -LauncherDir $home -VramTier 8 } catch { $failed = $true }
+    try { & $script -DataDir $data -LauncherDir $launcherHome -VramTier 8 } catch { $failed = $true }
     Assert $failed 'Unknown XML layout was accepted'
     Assert ([IO.File]::ReadAllText($xmlFile) -eq '<settings/>') 'Invalid fixture was modified'
     Write-Host 'RX 6000 fixture tests passed.'
