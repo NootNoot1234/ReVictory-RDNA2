@@ -161,8 +161,8 @@ struct ShaderPack {
     #[cfg(windows)]
     mapped: Option<MappedRead>,
     reader: Mutex<File>,
-    // FlushFileBuffers requires write access beyond an append-only handle.
-    // Never write through this handle: independent offsets would overwrite.
+    // Separate flush-only handle. All writes/seeks/truncations use the
+    // serialized writer handle; never write through this independent offset.
     sync: File,
     writer: Mutex<(File, u64)>,
     index: RwLock<HashMap<[u8; 32], (u64, u32)>>,
@@ -227,6 +227,9 @@ fn append_pack_record(file: &mut File, known_end: u64, record: &[u8])
     // The EOF query, repair and append must share this same OS lock.
     let (other, start) = scan_pack_tail(locked.0, known_end, end)?;
     if start != end { locked.0.set_len(start)?; }
+    // The writer has GENERIC_WRITE so it can repair tails on Windows; unlike
+    // FILE_APPEND_DATA it must explicitly seek to the validated append point.
+    locked.0.seek(SeekFrom::Start(start))?;
     locked.0.write_all(record)?;
     Ok((other, start, start + record.len() as u64))
 }
@@ -236,7 +239,9 @@ impl ShaderPack {
         let path = dir.join(pack_file(victory_shader::emit::wave_policy_key()));
         // Separate ABI filename + validated header: never scan/promote an old
         // RDNA 3 pack. Per-record build keys still include actual architecture.
-        let mut writer_file = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+        // FILE_APPEND_DATA alone cannot SetEndOfFile on Windows. Use a
+        // read/write handle and seek under PackLock for every append instead.
+        let mut writer_file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
         let locked = PackLock::new(&mut writer_file)?;
         let sync = OpenOptions::new().write(true).open(&path)?;
         if locked.0.metadata()?.len() == 0 {
