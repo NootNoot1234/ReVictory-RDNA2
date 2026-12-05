@@ -45,6 +45,22 @@ macro_rules! wrapped {
     };
 }
 
+// Test-only handshake at the real wrapper boundary. Sending before calling
+// Mutex::lock/Condvar::wait is insufficient: the thread may be descheduled
+// between that send and entering the measured wait.
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn notify_next_wait(entered: std::sync::mpsc::Sender<()>) {
+    NEXT_WAIT.with(|next| {
+        assert!(next.take().is_none(), "a wait observer is already armed");
+        next.set(Some(entered));
+    });
+}
+
 /// Runs `call`, a wait on `object` that may be long; what the caller may
 /// ask [`GetLastError`] about stays.
 ///
@@ -54,6 +70,11 @@ fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
     let t0 = ticks();
     let result = {
         let _standing = standing(object);
+        #[cfg(test)]
+        if let Some(entered) = NEXT_WAIT.try_with(std::cell::Cell::take).ok().flatten() {
+            // Disarm before sending: channel internals may themselves wait.
+            let _ = entered.send(());
+        }
         call()
     };
     // SAFETY: plain queries of this thread's own.

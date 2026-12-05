@@ -723,6 +723,26 @@ pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn repeated_settings_apply_is_byte_identical() {
+        for newline in ["\n", "\r\n"] {
+            let initial = format!("cheats=0{newline}fsr_profile=quality{newline}fsr_version=4{newline}");
+            let c = Choices::read_for(
+                "exe=D:\\my game\\game.exe\nextra=VICTORY_KEEP=7;VICTORY_DLSS5=0\n",
+                &initial,
+                Some(GpuVendor::Amd),
+            );
+            let own = c.own();
+            let menu = c.menu(&initial);
+            assert_eq!(c.menu(&menu).as_bytes(), menu.as_bytes());
+            let again = Choices::read_for(&own, &menu, Some(GpuVendor::Amd));
+            assert_eq!(again.own().as_bytes(), own.as_bytes());
+            assert_eq!(again.menu(&menu).as_bytes(), menu.as_bytes());
+            assert_eq!(again.settings(false), c.settings(false));
+            assert!(menu.contains("cheats=0\n"));
+        }
+    }
+
     /// Every `VICTORY_NAME = 'value'` of play.ps1's code.
     fn script() -> std::collections::BTreeSet<(String, String)> {
         let text = include_str!("../../../../scripts/play.ps1");

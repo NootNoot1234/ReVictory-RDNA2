@@ -28,7 +28,8 @@ function Restore-Original([string] $File) {
     else { Write-Warning "No RX 6000 backup for $File; left unchanged." }
 }
 function Set-Line([string] $Text, [string] $Key, [string] $Value) {
-    $pattern = '(?m)^' + [regex]::Escape($Key) + '=[^\r\n]*\r?$'
+    # Match only the line contents, not CR from an existing CRLF terminator.
+    $pattern = '(?m)^' + [regex]::Escape($Key) + '=[^\r\n]*'
     $line = "$Key=$Value"
     if ([regex]::IsMatch($Text, $pattern)) {
         return [regex]::Replace($Text, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $line })
@@ -36,7 +37,13 @@ function Set-Line([string] $Text, [string] $Key, [string] $Value) {
     return $Text.TrimEnd("`r", "`n") + "`r`n$line`r`n"
 }
 function Write-Settings([string] $File, [string] $Text) {
-    [IO.File]::WriteAllText($File, $Text, (New-Object Text.UTF8Encoding $false))
+    $encoding = New-Object Text.UTF8Encoding $false
+    $bytes = $encoding.GetBytes($Text)
+    if (Test-Path -LiteralPath $File) {
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($File))
+        if ($before -ceq [Convert]::ToBase64String($bytes)) { return }
+    }
+    [IO.File]::WriteAllBytes($File, $bytes)
 }
 
 $files = @(Get-ChildItem -Path (Join-Path $DataDir '*\storage\settings\settings.xml') -ErrorAction SilentlyContinue)

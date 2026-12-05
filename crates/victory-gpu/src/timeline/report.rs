@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
-        use std::sync::{Arc, Condvar, Mutex};
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
         hooks::wrap_own();
         record::make_room();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -896,9 +896,13 @@ mod tests {
         record::begin();
         record::frame();
         let first = super::super::record::ticks();
+        let (main_waiting, main_entered) = mpsc::channel();
         let worker = {
             let (gate, lock) = (gate.clone(), lock.clone());
             std::thread::spawn(move || {
+                // Do not finish the work before the parent actually enters
+                // its measured condvar wait, regardless of scheduling order.
+                main_entered.recv().unwrap();
                 let held = lock.lock().unwrap();
                 let working = span("the work of a test");
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -915,6 +919,7 @@ mod tests {
         };
         {
             let mut open = gate.0.lock().unwrap();
+            hooks::notify_next_wait(main_waiting);
             while !*open {
                 open = gate.1.wait(open).unwrap();
             }
@@ -924,13 +929,18 @@ mod tests {
         let other = worker.join().unwrap();
         // A contended lock.
         let held = lock.lock().unwrap();
+        let (lock_waiting, lock_entered) = mpsc::channel();
         let second = {
             let lock = lock.clone();
             std::thread::spawn(move || {
+                hooks::notify_next_wait(lock_waiting);
                 drop(lock.lock().unwrap());
                 record::thread()
             })
         };
+        // The duration now starts *after* entry into the instrumented wait;
+        // the sleep measures a real contention interval, not thread startup.
+        lock_entered.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(held);
         let second = second.join().unwrap();
@@ -940,7 +950,8 @@ mod tests {
         let chain = trace.chain(me, last, first);
         let work: u64 = chain.iter().filter(|p| p.thread == other && p.cause == "the work of a test").map(|p| p.to - p.from).sum();
         assert!(ms(work) >= 20.0, "{chain:?}");
-        let contended = trace.waits[&second]
+        let contended = trace.waits.get(&second)
+            .expect("the handshake guarantees an instrumented contended wait")
             .iter()
             .filter(|w| ms(w.t1 - w.t0) >= 10.0)
             .find_map(|w| trace.waker(second, w));
