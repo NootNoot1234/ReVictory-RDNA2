@@ -859,17 +859,20 @@ mod tests {
         assert_eq!(screen_worker_count(3, true), 1);
     }
 
-    /// A first use queues the pipeline and, within the budget, gets the
-    /// worker's answer (here: no host pipeline for no shaders).
+    /// A first use queues the pipeline; completion comes from a worker,
+    /// even if a loaded CI runner schedules it after the frame's budget.
     #[test]
     fn first_use_is_made_by_a_worker() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert!(ready(&p).is_none());
         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        let started = Instant::now();
-        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
-            std::thread::yield_now();
-        }
+        // Use the same completion predicate/condvar as the renderer, without
+        // a frame deadline: worker scheduling latency is not under test.
+        let (lock, done) = &DONE;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _completed = done.wait_while(held, |_| p.made.get().is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(matches!(p.made.get(), Some(None)));
     }
 

@@ -25,7 +25,8 @@ try {
         $overlay = Join-Path $launcherHome 'overlay.txt'
         # Auto fixture also checks undo of files that did not exist at apply.
         if ($tier -ne 0) {
-            [IO.File]::WriteAllText($launcher, "exe=D:\my game\game.exe`nextra=VICTORY_KEEP=7;VICTORY_DLSS5=1;VICTORY_WINDOWS_BAR_MB=4096`n")
+            $newline = if ($tier -eq 12) { "`r`n" } else { "`n" }
+            [IO.File]::WriteAllText($launcher, "exe=D:\my game\game.exe${newline}extra=VICTORY_KEEP=7;VICTORY_DLSS5=1;VICTORY_WINDOWS_BAR_MB=4096${newline}")
             [IO.File]::WriteAllText($overlay, "fsr_version=4`ndlss5_scale=0.5`ncheats=0`n")
         }
         $ownBefore = if (Test-Path $launcher) { [IO.File]::ReadAllText($launcher) } else { $null }
@@ -46,9 +47,27 @@ try {
         Assert ($appliedMenu.Contains('fsr_version=3')) 'FSR 3.1 must be selected'
         Assert ($appliedMenu.Contains('fsr_framegen=1')) 'Frame generation missing'
         if ($tier -ne 0) { Assert ($appliedOwn.Contains('VICTORY_KEEP=7')) 'Unrelated override lost' }
-        & $script @argsForScript
-        Assert ([IO.File]::ReadAllText($xmlFile) -eq $appliedXml) 'XML apply is not idempotent'
-        Assert ([IO.File]::ReadAllText($launcher) -eq $appliedOwn) 'Launcher apply is not idempotent'
+        if ($tier -ne 0) { Assert ($appliedOwn.Contains('exe=D:\my game\game.exe')) 'Game path changed' }
+        Assert ($appliedMenu.Contains('cheats=0') -or $tier -eq 0) 'Unrelated menu setting lost'
+        Assert ([regex]::Matches($appliedOwn, '(?m)^extra=').Count -eq 1) 'Duplicate extra lines'
+        $extraLine = [regex]::Match($appliedOwn, '(?m)^extra=([^\r\n]*)').Groups[1].Value
+        $keys = @($extraLine -split ';' | ForEach-Object { ($_ -split '=', 2)[0].ToUpperInvariant() })
+        Assert (@($keys | Select-Object -Unique).Count -eq $keys.Count) 'Duplicate launch override keys'
+        # Compare actual bytes (including BOM/newlines), not just decoded text.
+        # A fixed timestamp catches needless rewrites without scheduler sleeps.
+        $appliedBytes = @{}
+        $stamp = [DateTime]::SpecifyKind([DateTime]'2001-02-03T04:05:06', [DateTimeKind]::Utc)
+        foreach ($file in @($xmlFile, $launcher, $overlay)) {
+            $appliedBytes[$file] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+            [IO.File]::SetLastWriteTimeUtc($file, $stamp)
+        }
+        foreach ($again in 1..2) {
+            & $script @argsForScript
+            foreach ($file in @($xmlFile, $launcher, $overlay)) {
+                Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $appliedBytes[$file]) "Apply $again changed bytes: $file"
+                Assert ([IO.File]::GetLastWriteTimeUtc($file) -eq $stamp) "Apply $again rewrote unchanged file: $file"
+            }
+        }
         & $script @argsForScript -Undo
         Assert ([IO.File]::ReadAllText($xmlFile) -eq $original) 'XML undo did not restore original bytes'
         if ($tier -eq 0) {

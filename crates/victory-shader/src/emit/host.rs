@@ -565,6 +565,12 @@ impl Host {
         Some((waves.WaveLaneCountMax, rdna))
     }
 
+    /// Whether the device actually uses DXGI's software adapter (including
+    /// VICTORY_WARP=1), rather than inferring it from how it was requested.
+    pub fn is_software(&self) -> bool {
+        adapter_desc(&self.device).is_ok_and(|desc| software(&desc))
+    }
+
     /// Whether the adapter is an NVIDIA GPU (`VendorId == 0x10de`).
     pub fn is_nvidia(&self) -> bool {
         is_nvidia(&self.device)

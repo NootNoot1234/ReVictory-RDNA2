@@ -189,14 +189,14 @@ fn api() -> Option<&'static Api> {
         // SAFETY: the bridge's exports, with these signatures (victory_dlssg.cpp).
         unsafe {
             Some(Api {
-                init: std::mem::transmute::<_, Init>(find(c"vdg_init")?),
-                capture: std::mem::transmute::<_, Capture>(find(c"vdg_capture")?),
-                generate: std::mem::transmute::<_, Generate>(find(c"vdg_generate")?),
-                output: std::mem::transmute::<_, Output>(find(c"vdg_output")?),
-                real: std::mem::transmute::<_, Real>(find(c"vdg_real")?),
-                take: std::mem::transmute::<_, Take>(find(c"vdg_take")?),
-                wait: std::mem::transmute::<_, Wait>(find(c"vdg_wait")?),
-                status: std::mem::transmute::<_, Status>(find(c"vdg_status")?),
+                init: std::mem::transmute::<unsafe extern "system" fn() -> isize, Init>(find(c"vdg_init")?),
+                capture: std::mem::transmute::<unsafe extern "system" fn() -> isize, Capture>(find(c"vdg_capture")?),
+                generate: std::mem::transmute::<unsafe extern "system" fn() -> isize, Generate>(find(c"vdg_generate")?),
+                output: std::mem::transmute::<unsafe extern "system" fn() -> isize, Output>(find(c"vdg_output")?),
+                real: std::mem::transmute::<unsafe extern "system" fn() -> isize, Real>(find(c"vdg_real")?),
+                take: std::mem::transmute::<unsafe extern "system" fn() -> isize, Take>(find(c"vdg_take")?),
+                wait: std::mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(find(c"vdg_wait")?),
+                status: std::mem::transmute::<unsafe extern "system" fn() -> isize, Status>(find(c"vdg_status")?),
             })
         }
     })

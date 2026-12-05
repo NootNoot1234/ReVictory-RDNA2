@@ -26,8 +26,11 @@
 //! group, which the title's uses read: divisions by a constant).
 //!
 //! On the hardware adapter (WARP when there is none); without a device
-//! nothing runs. A failing run lists every case that differs, with a few
-//! of its lanes; `VICTORY_ISA_ALL=1` lists every lane.
+//! nothing runs. On WARP every selected case is still decoded/lowered, but
+//! unsupported lane operations and silicon-exact min/max/cndmask edge cases
+//! are not dispatched. Other cases keep the same strict result checks.
+//! A failing run lists every case that differs, with a few of its lanes;
+//! `VICTORY_ISA_ALL=1` lists every lane.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::lower;
@@ -3407,6 +3410,52 @@ fn scalar_cases() -> Vec<Case> {
     c
 }
 
+/// Known WARP limitations, not a fallback for arbitrary PSO/result failures.
+/// Labels start with the ISA operation and encoding. `Case::lanes` alone
+/// is not a hardware requirement: scalar cases also set it to disable
+/// masked runs. Keep the expected bits unchanged on physical GPUs.
+fn warp_hardware_only(case: &Case) -> Option<&'static str> {
+    let op = case.label.split_whitespace().next().unwrap_or("");
+    let dpp = case.label.split_whitespace().nth(1).is_some_and(|mode| matches!(mode, "dpp" | "dpp8"));
+    if dpp || matches!(op, "ds_swizzle_b32" | "v_readlane_b32" | "v_writelane_b32") {
+        Some("WARP cannot create these lane/DPP/swizzle pipelines")
+    } else if matches!(op,
+        "v_min_f32" | "v_max_f32" | "v_min3_f32" | "v_max3_f32"
+        | "v_min_f16" | "v_max_f16" | "v_pk_min_f16" | "v_pk_max_f16"
+        | "v_cndmask_b32"
+    ) {
+        Some("RDNA2 signed-zero/NaN/source-modifier bit semantics differ on WARP")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn warp_gating_is_limited_to_known_hardware_cases() {
+    let all = cases();
+    // Every affected operation must have a case, and every variant of that
+    // operation must be classified (including masked and modifier variants).
+    for op in [
+        "ds_swizzle_b32", "v_readlane_b32", "v_writelane_b32",
+        "v_min_f32", "v_max_f32", "v_min3_f32", "v_max3_f32",
+        "v_min_f16", "v_max_f16", "v_pk_min_f16", "v_pk_max_f16", "v_cndmask_b32",
+    ] {
+        let affected: Vec<_> = all.iter().filter(|c| c.label.split_whitespace().next() == Some(op)).collect();
+        assert!(!affected.is_empty(), "missing hardware case {op}");
+        assert!(affected.iter().all(|c| warp_hardware_only(c).is_some()), "{op}");
+    }
+    let lane_cases: Vec<_> = all.iter().filter(|c| c.label.split_whitespace().nth(1)
+        .is_some_and(|mode| matches!(mode, "dpp" | "dpp8"))).collect();
+    assert!(!lane_cases.is_empty());
+    assert!(lane_cases.iter().all(|c| warp_hardware_only(c).is_some()));
+    // Do not turn this into a blanket software-adapter skip: scalar, integer,
+    // ordinary float arithmetic and float comparisons still run on WARP.
+    for op in ["v_add_nc_u32", "v_add_f32", "v_mul_f32", "v_cmp_eq_f32", "s_add_u32"] {
+        assert!(all.iter().any(|c| c.label.split_whitespace().next() == Some(op)
+            && warp_hardware_only(c).is_none()), "no portable case left for {op}");
+    }
+}
+
 /// Runs `cases` (all of them unless `only` names some) and returns the
 /// failures, one line each.
 fn run(cases: Vec<Case>) -> Vec<String> {
@@ -3420,9 +3469,12 @@ fn run(cases: Vec<Case>) -> Vec<String> {
             return Vec::new();
         }
     };
+    let software = host.is_software();
     let all_lanes = std::env::var_os("VICTORY_ISA_ALL").is_some_and(|v| v == "1");
     let mut failures = Vec::new();
     let mut ran = 0;
+    let mut lowered = 0;
+    let mut hardware_only = 0;
     for case in &cases {
         // Sanity: the words decode as one instruction of the name meant.
         let words: Vec<u8> = case.body.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -3486,6 +3538,14 @@ fn run(cases: Vec<Case>) -> Vec<String> {
                     continue;
                 }
             };
+            lowered += 1;
+            if software && let Some(reason) = warp_hardware_only(case) {
+                // Translation failures above remain real failures on WARP;
+                // only known unsupported execution/bit-exact checks are gated.
+                hardware_only += 1;
+                eprintln!("{what}: lowered; hardware execution skipped on WARP: {reason}");
+                continue;
+            }
             let (root, pso) = match host.compute_pipeline(&shader) {
                 Ok(p) => p,
                 Err(e) => {
@@ -3564,7 +3624,7 @@ fn run(cases: Vec<Case>) -> Vec<String> {
         }
     }
     eprintln!(
-        "{ran} programs run, {} cases, {} failures",
+        "{ran} programs run, {lowered} lowered, {hardware_only} hardware-only runs skipped on WARP, {} cases, {} failures",
         cases.len(),
         failures.len()
     );
