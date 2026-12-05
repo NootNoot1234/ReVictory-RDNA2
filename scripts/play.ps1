@@ -7,18 +7,18 @@
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (quality 2560x1440,
 #               balanced 2258x1270 or performance 1920x1080 in, 3840x2160 out, the title's own output size):
-#               the newest FSR 3.1.x amd_fidelityfx_upscaler_dx12.dll offers, even on a card with FSR 4. Upscaling
-#               only (frame generation: -FrameGen). The DLL's folder: [paths].fidelityfx_dir in victory.toml or
+#               prefers FSR 3.1.6 even where the SDK also offers FSR 4. HUD-less frame generation is on
+#               by default (-FrameGen:$false disables). The DLL's folder: [paths].fidelityfx_dir in victory.toml or
 #               VICTORY_FIDELITYFX_DIR. The log names the version ("selected PC upscaler"), the sizes at the first
 #               upscaling; the menu's Stats tab (F1) shows it under Upscaler.
-# -Fsr4K        the same profiles; -FsrVersion 4 (the default: FSR 4.1.2 where AMD's SDK offers it for the card,
-#               FSR 3.1 otherwise, said in the log) or 3 (FSR 3.1). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+# -Fsr4K        the same profiles; defaults to Balanced, FSR 3.1.6 on RX 6000. -FsrVersion 4 is opt-in (not recommended;
+#               RDNA 2 has no WMMA / FP8). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
 # -Dlss         NVIDIA DLSS Super Resolution (quality/balanced/performance -> 4K) via Streamline SDK DLLs in
 #               bin\streamline (or VICTORY_STREAMLINE_DIR / [paths].streamline_dir). Falls back to FSR 3.1 if
 #               not on an NVIDIA RTX GPU.
 # -DlssFrameGen NVIDIA DLSS Frame Generation (+ Reflex, requires RTX 40/50 + Windows HAGS). Use -DlssFgMult 2|3|4
 #               for 2x (RTX 40+) or 3x/4x Multi Frame Generation (RTX 50+). Implies -Dlss quality if no profile given.
-# -FrameGen     with -Fsr3/-Fsr4K: AMD's FSR frame generation, a frame made between each two of the title's
+# -FrameGen     on by default (-FrameGen:$false disables), with -Fsr3/-Fsr4K: AMD's FSR frame generation, a frame made between each two of the title's
 #               (VICTORY_FSR_FRAMEGEN=1; README.md, "Frame generation"). Needs amd_fidelityfx_framegeneration_dx12.dll
 #               next to the upscaler's DLL, from the same AMD FSR SDK 2.4.0 (Kits\FidelityFX\signedbin); without
 #               it the log says which file to copy and the run upscales only. The menu's Game settings tab (F1)
@@ -26,7 +26,7 @@
 #               the picture before its UI composite; -More @{VICTORY_FRAMEGEN_HUDLESS='0'} without it, the HUD then
 #               smears over moving backgrounds); latency grows by about one frame. The overlay's FPS shows presented
 #               frames and the title's ("real"). For an even picture cap the title at half the display's refresh:
-#               -More @{VICTORY_FRAME_INTERVAL_MS='16.667'} on 120 Hz. Without -FrameGen, what the menu chose last.
+#               -More @{VICTORY_FRAME_INTERVAL_MS='16.667'} on 120 Hz. Defaults to FSR 3.1.6 HUD-less split.
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
@@ -34,7 +34,7 @@
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Fast         the renderer patches and switches measured to save time but still off by default:
 #               ports 1, 2, 6 and 7, card copies from 1 MiB, uploads on their own queue, barriers
-#               joined, helpers that spin briefly, 12 list threads, a copy at its place in a list
+#               joined, helpers that spin briefly, CPU-scaled list threads, a copy at its place in a list
 #               no longer holding up a whole submission (VICTORY_PLACED_ORDER: the 17-44 ms stalls
 #               while moving), the render-target pool left to the GPU (VICTORY_GPU_ONLY: no guards,
 #               copies or landing for it), the title's streaming page-mapping copies done beside its
@@ -145,9 +145,9 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
-    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '4',
+    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss,
-    [switch]$FrameGen,
+    [switch]$FrameGen = $true,
     [switch]$DlssFrameGen,
     [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
     [switch]$Borderless,
@@ -211,6 +211,10 @@ if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of yo
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY_COPY = '1'
     VICTORY_AMBIENT = '0.8'
+    VICTORY_CARD_AWAKE = '0'; VICTORY_DLSS5 = '0'
+    VICTORY_VRAM_RESERVE = '1'; VICTORY_ROOT_REACH_KB = '1024'
+    VICTORY_FRAMEGEN_HUDLESS = '1'; VICTORY_FRAMEGEN_VERSION = '3'
+    VICTORY_THIN_SPLIT = '0'; VICTORY_LANE_CORE = '0'
     # The title's own 30 fps cap, for steady pacing while the frame takes more than 33 ms at times.
     # -More @{VICTORY_FRAME_INTERVAL_MS='0'} uncaps it, '16.667' for 60 (also live in the menu).
     VICTORY_FRAME_INTERVAL_MS = '33.333'
@@ -232,6 +236,7 @@ if ($PcQuality) {
     $settings.VICTORY_TITLE_QUALITY = 'directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1'
     $settings.VICTORY_SMALL_CULL = '1.35'; $settings.VICTORY_LOD_SCALE = '0.85'
 }
+if (-not $Fsr4K -and -not $Fsr3 -and -not $Dlss -and -not $DlssFrameGen) { $Fsr4K = 'balanced' }
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
     $Fsr4K = $Fsr3; $FsrVersion = '3'
@@ -256,7 +261,7 @@ if ($DlssFrameGen) {
     if ($FrameGen) {
         if (-not $Fsr4K) { Write-Host "-FrameGen needs -Fsr3 or -Fsr4K: frame generation takes the PC upscaler's depth and motion vectors."; exit 1 }
         $settings.VICTORY_FSR_FRAMEGEN = '1'
-    }
+    } else { $settings.VICTORY_FSR_FRAMEGEN = '0' }
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
@@ -265,7 +270,11 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
-    $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
+    # Same bounded Auto policy as victory_core::workers::auto_workers.
+    $logical = [Environment]::ProcessorCount
+    $settings.VICTORY_THIN_THREADS = [string][Math]::Min(12, [Math]::Max(1, [int][Math]::Floor($logical / 2)))
+    $settings.VICTORY_WIDE_THREADS = [string][Math]::Min(6, [Math]::Max(1, [int][Math]::Floor($logical / 4)))
+    $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'

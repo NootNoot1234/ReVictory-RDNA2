@@ -53,7 +53,7 @@ pub struct SpatialGrid {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx2,fma")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn spatial_radius_cull_avx512(
     out_indices: *mut u32,
@@ -128,7 +128,7 @@ unsafe fn spatial_radius_cull_avx512(
 
     if chunk < end_chunk {
         // Handle the single odd trailing 8-entity chunk with AVX2+FMA.
-        // SAFETY: `avx512f` implies `avx2` and `fma` on x86-64.
+        // SAFETY: dispatcher checks avx512f, avx2 and fma separately.
         out_pos = unsafe {
             spatial_radius_cull_avx2(out_indices, out_dist_sq, out_pos, grid, chunk, end_chunk, center)
         };
@@ -260,7 +260,10 @@ pub extern "win64" fn recomp_spatial_radius_cull(
         let c = *center;
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
                 return spatial_radius_cull_avx512(
                     out_indices,
                     out_dist_sq,
@@ -304,7 +307,7 @@ fn segment_params(seg_start: [f32; 3], seg_end: [f32; 3]) -> ([f32; 3], [f32; 3]
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx2,fma")]
 #[allow(clippy::incompatible_msrv, clippy::too_many_arguments)]
 unsafe fn spatial_segment_cull_avx512(
     out_indices: *mut u32,
@@ -565,7 +568,10 @@ pub extern "win64" fn recomp_spatial_segment_cull(
         let b = *seg_end;
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
                 return spatial_segment_cull_avx512(
                     out_indices,
                     out_dist_sq,

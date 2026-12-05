@@ -12,6 +12,13 @@ const BASE: Set = &[
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
+    ("VICTORY_CARD_AWAKE", "0"),
+    ("VICTORY_DLSS5", "0"),
+    ("VICTORY_VRAM_RESERVE", "1"),
+    ("VICTORY_ROOT_REACH_KB", "1024"),
+    ("VICTORY_FRAMEGEN_HUDLESS", "1"),
+    ("VICTORY_THIN_SPLIT", "0"),
+    ("VICTORY_LANE_CORE", "0"),
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
@@ -32,7 +39,6 @@ const FAST: Set = &[
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
-    ("VICTORY_THIN_THREADS", "12"),
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
@@ -258,7 +264,7 @@ pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
 
 /// Logical CPU count used to auto-scale worker threads.
 pub(super) fn logical_cpus() -> usize {
-    std::thread::available_parallelism().map_or(16, usize::from)
+    std::thread::available_parallelism().map_or(4, usize::from)
 }
 
 /// CPU-scaled `(thin, wide)` worker thread counts for profile `idx` on `logical` CPUs.
@@ -269,7 +275,7 @@ pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
         2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),           // Medium
         3 => ((n * 3 / 4).clamp(4, 16), (n * 3 / 8).clamp(2, 10)),  // High
         4 => (n.clamp(4, 20), (n / 2).clamp(2, 12)),                // Max
-        _ => ((n * 3 / 4).clamp(4, 16), (n / 3).clamp(2, 10)),      // Auto
+        _ => victory_core::workers::auto_workers(logical),         // Auto
     }
 }
 
@@ -282,11 +288,11 @@ impl Default for Choices {
     fn default() -> Self {
         Choices {
             exe: String::new(),
-            fsr: 0,
-            fsr4: true,
+            fsr: 2,
+            fsr4: false,
             dlss: false,
-            framegen: false,
-            framegen_3: false,
+            framegen: true,
+            framegen_3: true,
             dlss_fg: 0,
             cap: CAPS[0].0.into(),
             output: String::new(),
@@ -375,7 +381,10 @@ impl Choices {
     /// Applies vendor-recommended settings (used both on initial auto-detect
     /// and when switching between GPUs in a multi-GPU system).
     pub(super) fn apply_vendor_defaults(&mut self, vendor: GpuVendor) {
+        self.dlss5_scale = 0;
         if vendor.is_nvidia() {
+            self.fsr = 0;
+            self.framegen = false;
             self.nvidia = true;
             self.fsr4 = false;
             self.dlss = true;
@@ -384,9 +393,11 @@ impl Choices {
             self.inplace = 0;
         } else {
             self.nvidia = false;
-            self.fsr4 = true;
+            self.fsr = 2;
+            self.framegen = true;
+            self.fsr4 = false;
             self.dlss = false;
-            self.framegen_3 = false;
+            self.framegen_3 = true;
             self.dlss_fg = 0;
             self.inplace = 1;
         }
@@ -654,9 +665,7 @@ impl Choices {
         if dlss_fg_on {
             set("VICTORY_DLSS_FG_MULT", &self.dlss_fg.clamp(2, 4).to_string());
         }
-        if self.framegen_3 {
-            set("VICTORY_FRAMEGEN_VERSION", "3");
-        }
+        set("VICTORY_FRAMEGEN_VERSION", if self.framegen_3 { "3" } else { "4" });
         if !self.adapter.trim().is_empty() {
             set("VICTORY_D3D12_ADAPTER", self.adapter.trim());
         }
@@ -830,7 +839,7 @@ mod tests {
         assert_eq!(amd_saved_on.settings(false)["VICTORY_NVIDIA"], "0");
         // AMD defaults keep NVIDIA mode and DLSS off, and saved DLSS flags are cleared on AMD.
         let amd = Choices::read_for("dlss=1\ndlss_fg=4\n", "fsr_profile=ultra-performance\n", Some(GpuVendor::Amd));
-        assert!(!amd.nvidia && amd.fsr4 && !amd.dlss && amd.dlss_fg == 0 && !amd.framegen_3 && amd.inplace == 1);
+        assert!(!amd.nvidia && !amd.fsr4 && !amd.dlss && amd.dlss_fg == 0 && amd.framegen_3 && amd.inplace == 1);
         assert_eq!(amd.fsr, 4);
         assert_eq!(amd.settings(false)["VICTORY_FSR_4K"], "ultra-performance");
         assert_eq!(amd.settings(false)["VICTORY_NVIDIA"], "0");
@@ -839,11 +848,28 @@ mod tests {
     }
 
     #[test]
+    fn rdna2_defaults_use_fsr31_and_disable_neural_rendering() {
+        let c = Choices::default_for(Some(GpuVendor::Amd));
+        let s = c.settings(false);
+        assert_eq!(s["VICTORY_FSR_4K"], "balanced");
+        assert_eq!(s["VICTORY_FSR_VERSION"], "3");
+        assert_eq!(s["VICTORY_FRAMEGEN_VERSION"], "3");
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
+        assert_eq!(s["VICTORY_FRAMEGEN_HUDLESS"], "1");
+        assert_eq!(s["VICTORY_DLSS5"], "0");
+        assert_eq!(s["VICTORY_THIN_SPLIT"], "0");
+        assert_eq!(s["VICTORY_LANE_CORE"], "0");
+        for n in [6, 8, 12, 14, 16, 32] {
+            assert_eq!(threads_for(0, n), victory_core::workers::auto_workers(n));
+        }
+    }
+
+    #[test]
     fn what_a_run_gets() {
         let c = Choices { fsr: 1, framegen: true, gpu_opt: false, inplace: 0, ..Choices::default() };
         let s = c.settings(false);
         assert_eq!(s["VICTORY_FSR_4K"], "quality");
-        assert_eq!(s["VICTORY_FSR_VERSION"], "4");
+        assert_eq!(s["VICTORY_FSR_VERSION"], "3");
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
         assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_KB"], "1024");
@@ -867,7 +893,7 @@ mod tests {
         assert_eq!(opt["VICTORY_NATIVE_FP16"], "1");
         assert_eq!(opt["VICTORY_MESH_SPLIT"], "0");
         assert!(!opt.contains_key("VICTORY_INDIRECT_CLAMP"));
-        assert!(!opt.contains_key("VICTORY_CARD_AWAKE"));
+        assert_eq!(opt["VICTORY_CARD_AWAKE"], "0");
         assert_eq!(opt["VICTORY_RECOMP"], "2");
         assert_eq!(opt["VICTORY_RT_PRESET"], "nort");
         assert_eq!(opt["VICTORY_INPLACE"], "1");
@@ -889,13 +915,13 @@ mod tests {
         assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
         assert_eq!(ip["VICTORY_WIDE_THREADS"], max_wide.to_string());
         // Scaling across smaller and larger CPUs for every preset.
-        assert_eq!(threads_for(0, 8), (6, 2));
+        assert_eq!(threads_for(0, 8), (4, 2));
         assert_eq!(threads_for(1, 8), (3, 1));
         assert_eq!(threads_for(4, 8), (8, 4));
-        assert_eq!(threads_for(0, 16), (12, 5));
+        assert_eq!(threads_for(0, 16), (8, 4));
         assert_eq!(threads_for(2, 16), (8, 4));
         assert_eq!(threads_for(4, 16), (16, 8));
-        assert_eq!(threads_for(0, 32), (16, 10));
+        assert_eq!(threads_for(0, 32), (12, 6));
         assert_eq!(threads_for(4, 32), (20, 12));
         // Skip intro sets VICTORY_SKIP_BINK=intro (and stays unset when off).
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));
@@ -914,7 +940,7 @@ mod tests {
         assert_eq!(Choices::default().series_s_output_label("2560x1440"), None);
         assert!(!Choices::default().settings(false).contains_key("VICTORY_OUTPUT"));
         // Frame generation needs the upscaler.
-        let s = Choices { framegen: true, ..Choices::default() }.settings(true);
+        let s = Choices { fsr: 0, framegen: true, ..Choices::default() }.settings(true);
         assert_eq!((s["VICTORY_FSR_4K"].as_str(), s["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
         assert_eq!(s[DRED], "faults");
         let safe = Choices { fast: false, stream: false, soft: false, gpu_opt: false, ..Choices::default() }.settings(false);

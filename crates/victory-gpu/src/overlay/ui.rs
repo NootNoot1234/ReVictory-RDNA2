@@ -444,6 +444,7 @@ const FSR_PROFILES: [(&str, &str); 5] = [
     ("performance", "Performance · 1080p"),
     ("ultra-performance", "Ultra Perf · 720p"),
 ];
+// RX 6000 default is FSR 3.1.6: no RDNA 3 WMMA or RDNA 4 FP8 acceleration.
 const FSR_VERSIONS: [(&str, &str); 2] = [("3", "FSR 3.1"), ("4", "FSR 4 (auto)")];
 
 /// What the saved settings say for the next start (`fsr_profile`,
@@ -1506,7 +1507,7 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             if mode_active {
                 *inspector = InspectorInfo {
                     title: "DLSS 5 Execution Mode".to_owned(),
-                    body: "Async runs neural inference on a background HIP/ZLUDA thread (~0 FPS drop); Sync waits inline each frame for zero lag.".to_owned(),
+                    body: "Async uses background HIP/ZLUDA inference but still costs GPU time. gfx103x has no WMMA acceleration; Sync waits inline.".to_owned(),
                     reset_entry: None,
                 };
             }
@@ -1530,7 +1531,7 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             if preset_active {
                 *inspector = InspectorInfo {
                     title: "DLSS 5 Network Preset".to_owned(),
-                    body: "Selects model size: Default, Large (higher fidelity), or Small (fastest evaluation on RX 7900 XTX).".to_owned(),
+                    body: "Experimental, OFF by default on RX 6000. gfx103x runs HIP/ZLUDA without RDNA 3 WMMA; expect significantly higher per-evaluation latency than RX 7900 XTX.".to_owned(),
                     reset_entry: None,
                 };
             }

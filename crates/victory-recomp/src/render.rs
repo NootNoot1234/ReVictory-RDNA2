@@ -365,6 +365,8 @@ const CLEAR_SLOTS_COUNT: usize = (CLEAR_SLOTS_END - CLEAR_SLOTS_START) / 8; // 2
 const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(8));
 
 #[cfg(target_arch = "x86_64")]
+// VPTESTMQ on ZMM registers needs AVX512F, not BW or VL. Do not switch
+// this to the 128/256-bit masked forms without adding the VL runtime guard.
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn clear_slots_avx512(ctx: *mut u8, release: ReleaseSlotFn) {

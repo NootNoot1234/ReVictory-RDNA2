@@ -656,8 +656,8 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool, bool)> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
-/// Caps ReBAR mapped-window budget by dedicated VRAM under NVIDIA compatibility
-/// mode so 8–12 GiB GeForce cards do not push WDDM VidMM over budget.
+/// Caps ReBAR mapped-window budget by dedicated VRAM: RX 6000 tiers
+/// are 256/512/1024 MiB for <=8/12/16 GiB. Retains stricter NVIDIA caps.
 fn capped_mapped_most(asked_mb: u64, vram_mb: u64, nvidia_mode: bool) -> u64 {
     let mb = if nvidia_mode && vram_mb > 0 {
         if vram_mb <= 8 * 1024 {
@@ -667,10 +667,16 @@ fn capped_mapped_most(asked_mb: u64, vram_mb: u64, nvidia_mode: bool) -> u64 {
         } else {
             asked_mb
         }
+    } else if vram_mb <= 8 * 1024 {
+        asked_mb.min(256)
+    } else if vram_mb <= 12 * 1024 {
+        asked_mb.min(512)
+    } else if vram_mb <= 16 * 1024 {
+        asked_mb.min(1024)
     } else {
         asked_mb
     };
-    mb << 20
+    mb.saturating_mul(1 << 20)
 }
 
 fn window_mapped_most() -> u64 {
@@ -2176,7 +2182,7 @@ fn spin(there: impl Fn() -> bool) {
 }
 
 /// How many threads are kept for [`wide`]: a quarter of the logical
-/// processors, 2 to 6 (6 on a 16-core part with SMT), or
+/// processors, 1 to 6 (6 on a 16-core part with SMT), or
 /// `VICTORY_WIDE_THREADS=<n>` (1 to 31). They are shared by a submission's
 /// refreshes, the plan made beside it, the snapshots and the compares after
 /// the card, and are kept on the fast cores with the submitting thread.
@@ -2199,7 +2205,7 @@ pub(crate) fn kept_threads() -> usize {
 fn wide_threads_for(setting: Option<&str>, logical: Option<usize>) -> usize {
     match setting.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
         Some(n) => n.min(31),
-        None => logical.map_or(4, |n| n / 4).clamp(2, 8),
+        None => victory_core::workers::auto_workers(logical.unwrap_or(4)).1,
     }
 }
 
@@ -2664,19 +2670,19 @@ mod wide_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A quarter of the processors, 2 to 8, unless `VICTORY_WIDE_THREADS`
+    /// A quarter of the processors, 1 to 6, unless `VICTORY_WIDE_THREADS`
     /// gives a number (at most 31; 0 and words are ignored).
     #[test]
     fn helpers_are_a_quarter_of_the_processors_or_as_asked() {
-        assert_eq!(wide_threads_for(None, Some(32)), 8);
+        assert_eq!(wide_threads_for(None, Some(32)), 6);
         assert_eq!(wide_threads_for(None, Some(16)), 4);
-        assert_eq!(wide_threads_for(None, Some(4)), 2);
-        assert_eq!(wide_threads_for(None, None), 4);
+        assert_eq!(wide_threads_for(None, Some(4)), 1);
+        assert_eq!(wide_threads_for(None, None), 1);
         assert_eq!(wide_threads_for(Some("12"), Some(32)), 12);
         assert_eq!(wide_threads_for(Some(" 10 "), Some(32)), 10);
         assert_eq!(wide_threads_for(Some("64"), Some(32)), 31);
-        assert_eq!(wide_threads_for(Some("0"), Some(32)), 8);
-        assert_eq!(wide_threads_for(Some("many"), Some(32)), 8);
+        assert_eq!(wide_threads_for(Some("0"), Some(32)), 6);
+        assert_eq!(wide_threads_for(Some("many"), Some(32)), 6);
     }
 
     /// Every job runs once, however many there are, and `wide` returns
@@ -9094,7 +9100,11 @@ mod held_tests {
 
     #[test]
     fn nvidia_mode_caps_rebar_windows_by_vram() {
-        assert_eq!(super::capped_mapped_most(1024, 8 * 1024, false), 1024 << 20);
+        for (vram_mb, cap) in [(0, 256), (8176, 256), (12272, 512), (16338, 1024)] {
+            assert_eq!(super::capped_mapped_most(4096, vram_mb, false), cap << 20);
+            assert_eq!(super::capped_mapped_most(0, vram_mb, false), 0);
+        }
+        assert_eq!(super::capped_mapped_most(1024, 8 * 1024, false), 256 << 20);
         assert_eq!(super::capped_mapped_most(1024, 8 * 1024, true), 0);
         assert_eq!(super::capped_mapped_most(1024, 12 * 1024, true), 512 << 20);
         assert_eq!(super::capped_mapped_most(128, 12 * 1024, true), 128 << 20);

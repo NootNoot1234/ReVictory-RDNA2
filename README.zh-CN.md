@@ -1,275 +1,81 @@
-# 面向 Radeon RX 7000 的 ReVIctory
+# ReVictory-RDNA2 — Radeon RX 6000
 
-这是 [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) 的一个版本，针对
-**AMD Radeon RX 7000 显卡**（RDNA 3：RX 7600 至 RX 7900 XTX）调优。它让你用
-**自己的游戏副本**在 Windows PC 上运行该游戏的 Xbox Series 版本。
+本仓库为 **NootNoot1234/ReVictory-RDNA2**，针对 **AMD Radeon RX 6000
+（RDNA 2，`gfx1030`–`gfx1036`）**。基于
+[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)
+及 **ReVIctory v0.5.0**，保留上游作者署名和许可证。
 
-> **本仓库及其下载中不包含任何游戏文件。** 你需要自己拥有 Xbox Series 版游戏
-> 1.0.2.1 的副本，且其文件可在磁盘上读取。本项目与游戏的开发商或发行商无关联，
-> 也未获其认可。
+**注意：本次移植尚未在 Windows / RX 6000 实机上验证。** 用户提供的 RX 6800 XT
+日志属于目标基线，不是本次修改的测试结果。旧 RDNA 3 跑分不能作为 RX 6000 性能承诺。
+完整说明、环境变量与故障排查请参阅 [英文 README](README.md) 和
+[工程记录](docs/rdna2-port.md)。
 
-## 预期表现
+## 硬件与默认设置
 
-在单台 PC 上测量：**Radeon RX 7900 XTX**、**Ryzen 7 9800X3D**、**32 GB 内存**、
-Windows 11、**4K**（`3840×2160`，AMD FSR 3.1 Balanced `2258×1270`）。
+- Windows 10/11 x64、近期 AMD 驱动、D3D12 Agility SDK **621**、SM 6.6 和硬件网格着色器。
+- RX 6000 **8 / 12 / 16 GB** 显卡，建议 **32 GB 内存**、SSD 和系统管理的分页文件。
+- 推荐 AVX2 + FMA，BMI2 可加速 BCPack；**无需 AVX-512**。
+- 默认 **FSR 3.1.6 Balanced + FSR 3.1.6 HUD-less 补帧**（FidelityFX SDK 2.4.0）。
+- 光追关闭，软件页表和流式限制开启，工作线程 **Auto**，**DLSS 5 Neural 关闭**。
+- RDNA 2 没有 RDNA 3 的 WMMA 或 RDNA 4 的 FP8 加速；FSR 4 / Lite 不作为默认方案。
 
-### 已验证的锁定坐标 A/B 基准测试（关闭帧生成、关闭 DLSS 5、管线已预热）
+## 安装与显存档位
 
-在同一处重负载城镇坐标（`x=-2139.20, y=-5542.18, z=5.08, heading=8.8`，锁定正午
-晴天，约 8,000–9,400 次绘制/帧，`PipeMaking=0`）进行 2 次运行的预热平均值：
-
-| 指标 | 上一代 `ReVictory-RDNA3`（`0dd5d54`） | 上游原版（`74ff043`） | **本构建（`ReVictory-RDNA3`）** | **对比上一代（`0dd5d54`）** | **对比上游（`74ff043`）** |
-|---|---:|---:|---:|---:|---:|
-| **DXIL 着色器缓存（25,985 个着色器）** | 935.63 MiB（松散） | 765.99 MiB（打包） | **763.65 MiB**（打包） | **-172.0 MiB（-18.4%）** | **-2.33 MiB（-0.30%）** |
-| **重负载城镇待机 — 平均 FPS** | 22.17 FPS | 29.80 FPS | **30.10 FPS** | **+7.93 FPS（+35.8%）** | **+0.30 FPS（+1.0%）** |
-| **重负载城镇待机 — 帧时间** | 45.60 ms | 34.70 ms | **33.20 ms** | **-12.40 ms（-27.2%）** | **-1.50 ms（-4.3%）** |
-| **重负载城镇待机 — CPU 准备** | 15.50 ms | 10.40 ms | **9.00 ms** | **-6.50 ms（-41.9%）** | **-1.40 ms（-13.5%）** |
-| **重负载城镇待机 — Thin 停顿** | 9.20 ms | 4.60 ms | **4.10 ms** | **-5.10 ms（-55.4%）** | **-0.50 ms（-10.9%）** |
-| **重负载城镇待机 — 槽位锁等待** | 20.05 ms | ~0.0 ms | **~0.0 ms** | **-20.0 ms（-100%）** | ~0 |
-| **67 mph 流式巡航 — 平均 FPS** | 19.93 FPS | 23.40 FPS | **23.95 FPS** | **+4.02 FPS（+20.2%）** | **+0.55 FPS（+2.4%）** |
-| **67 mph 流式巡航 — 帧时间** | 51.00 ms | 45.55 ms | **41.65 ms** | **-9.35 ms（-18.3%）** | **-3.90 ms（-8.6%）** |
-| **67 mph 流式巡航 — CPU 准备** | 21.60 ms | 17.20 ms | **15.00 ms** | **-6.60 ms（-30.6%）** | **-2.20 ms（-12.8%）** |
-| **67 mph 流式巡航 — Thin 停顿** | 13.55 ms | 8.55 ms | **7.60 ms** | **-5.95 ms（-43.9%）** | **-0.95 ms（-11.1%）** |
-| **67 mph 流式巡航 — 槽位锁等待** | 36.80 ms | ~0.0 ms | **~0.0 ms** | **-36.8 ms（-100%）** | ~0 |
-| **屏幕显示，AMD FSR 帧生成开启** | ~40–44 FPS | ~47–60 FPS | **~48–60+ FPS** | **流畅度提升 8–16 FPS** | **巡航干净 3.9 ms** |
-
-完整的历史记录见 [docs/my-pc/README.md](docs/my-pc/README.md)。较慢的 RX 7000 显卡
-帧数会少一些；如果你的卡吃力，请把 **Upscaler** 降到 *FSR Performance*。
-
-## 此版本的不同之处
-
-由 **VGLALALA** 维护——基于 **ReVIctory v0.5.0**，并在上游之外加入了原创的
-**RDNA 3（RX 7000）** 和 **Ryzen X3D（Zen 5 AVX-512 / BMI2）** 优化：
-
-- **原创的逆向工程 AVX-512 内核（`victory-recomp`，共 33 个函数）**：
-  - **新增 `vic_SpatialSegmentCullAvx2`（`+0x2987e60`）**：从 `game_scarlett_master.exe`
-    逆向而来（与 `vic_SpatialRadiusCullAvx2` 为孪生实现，共享 `+0x65f23a0` 处的
-    8 KiB AVX2 压缩 LUT），并重新编译为**完整的 16 宽 AVX-512**，使用硬件
-    `_mm512_mask_compressstoreu_*`（零 LUT 加载、零 `VPERMPS`、对被剔除的区块
-    零存储）。
-  - **升级 `vic_ClearBoundDescriptorSlots`（`+0x4da9ec0`）**：从 256 位 AVX2 升级为
-    **512 位 AVX-512**（`vptestmq` + 位扫描），每周期扫描 64 字节（8 个指针），
-    在空缓存行上零分支。
-  - 完整的上游外科手术式重编译（`VICTORY_RECOMP=2`：描述符表填充器、常量环、
-    Heap 0/2 显式 GPU-only 回读分类、绘制顶点流绑定、同步/MPMC/哈希/LOD/半径剔除）。
-- **RDNA 3 着色器编译器优化（`victory-shader` + `victory-dxil`）**：
-  - **为 RDNA 3（`gfx1100`）修复 `VICTORY_WAVE32_RELAX=1`**：此前在 AMD GPU 上启用
-    Wave32 松弛会意外进入 NVIDIA 的双波分体 LDS 仿真分支（注入额外的
-    `GroupMemoryBarrierWithGroupSync` 屏障和 LDS 交换！）。现在在原生 Wave64 GPU
-    （RDNA 2/3/4）上，它只会把**零开销的半内着色器**松弛为 Wave32——从而释放
-    **RDNA 3 的 2× 双发射 VALU**——同时让跨半/LDS 着色器继续使用硬件原生 Wave64。
-  - **新的精确 DXIL 优化通道（`victory-dxil/src/bitcode/opt.rs`）**：`Sub(x,x)/Xor(x,x) -> 0`、
-    冗余移位掩码消除（`(x >> 16) & 0xFFFF -> x >> 16`）、移位与 `Xor`/`Sub` 重关联、
-    取反守卫 select 规范化（`Select(Xor(c,1), t, f) -> Select(c, f, t)`）、
-    `v_cndmask` 比较折叠（`Cmp(NE, Select(c,1,0), 0) -> c`）、广义
-    `Bitcast(Select(c, Bitcast(f), const))` 消除、无损的 `FpTrunc(FpExt(h)) -> h`、
-    `IMax`/`IMin`/`UMax` + `Saturate`/`FAbs` 常量折叠，以及针对
-    `VICTORY_LEGACY_MUL=data` + `VICTORY_NATIVE_FP16=1` 的有界
-    `FpTrunc`/`FpExt` 有限性证明。
-  - 在 **Extra GPU optimizations** 中默认启用 `VICTORY_SHADER_OPT=255`、
-    `VICTORY_NATIVE_FP16=1`、`VICTORY_FAST_MATH=1`（`nsz|arcp`）、
-    `VICTORY_F32_DENORM=ftz`、`VICTORY_WAVE32_RELAX=1` 和 `VICTORY_LEGACY_MUL=data`。
-- **并行的 CPU 与内存改进**：
-  - **PR #55（`VICTORY_BCPACK_FAST_BC7=1`）**：BMI2 `pext` 打包 BC7 纹理解码器
-    （在 **Extra GPU optimizations** 中默认启用）。
-  - **PR #51（`VICTORY_THIN_SPLIT=1`）与 `VICTORY_LANE_CORE=1`**：作为面向
-    12–16+ 核 CPU 的可选开关；在 8 核 Ryzen 7 9800X3D 上的锁定 A/B 测试表明它们
-    会减少 `ThinStallMs` 但增加游戏线程 CPU 争用，因此默认关闭。
-  - **PR #48**（BAR 窗口保持在显存驻留线以下——修复纹理消失）、**PR #41**
-    （4 MiB 根视图边界修复——修复载具车身变黑）和 **PR #50**（FSR Native AA
-    100% 预设）。
-- **AMD Radeon（RDNA 3）上的 DLSS 5 神经渲染**：
-  - v0.5.0 Tactical Slate 启动器中有专门的 **Settings → DLSS 5 Neural** 标签页，
-    并提供游戏内 **F1** 实时控制，基于
-    [RedDukeDev 的 DLSS 5 运行时](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-    通过 ZLUDA/HIP 实现。
-  - 超分与帧生成使用**原生 AMD FSR**，**DLSS 5 仅用于神经渲染**（帧内 HDR
-    后置超分，具备完整深度、运动矢量和曝光；`IN_FRAME_SEEN` 锁存可防止 HDR↔SDR
-    菜单闪烁；平滑的 4 帧混合；可选 **Default / Large / Small (Fastest)** 网络预设）。
-
-## 你需要准备
-
-- [ ] 一块 **Radeon RX 7000** 显卡，并安装较新的
-      [AMD Software: Adrenalin](https://www.amd.com/en/support/download/drivers.html)
-      驱动。其他显卡或许可用，但本版本仅针对 RX 7000 调优和测试。
-- [ ] **Windows 11**（Windows 10 需要 Microsoft 更新的 Direct3D 12，见
-      [docs/README-upstream.md](docs/README-upstream.md)）。
-- [ ] **32 GB 及以上内存**。
-- [ ] C 盘**约 15 GB 可用空间**用于缓存。
-- [ ] **你自己的游戏副本**（包含 `game_scarlett_master.exe` 的文件夹）。
-- [ ] 建议：在 BIOS 中开启 **Smart Access Memory / Resizable BAR**。
-
-## 安装步骤
-
-步骤 1–4 只需做一次。首次大约需要一小时，大部分时间都在等待。
-
-### 1. 增大 Windows 页面文件（一次）
-
-游戏需要约 30 GB 内存。在 32 GB 内存下，Windows 还需要较大的页面文件，否则游戏
-会内存不足而卡顿或崩溃。
-
-1. 按 **Windows 键**，输入 **`advanced system settings`**，打开
-   *查看高级系统设置*。
-2. 在 **性能** 下点击 **设置...**，然后 **高级** 标签页，再点 **更改...**。
-3. 取消勾选 **自动管理所有驱动器的分页文件大小**。
-4. 点击 **C:** 盘，选择 **自定义大小**，初始大小填 **32768**，最大值填 **49152**。
-5. 点击 **设置**，然后在每个窗口点 **确定**，并**重启 PC**。
-
-### 2. 下载并解压
-
-1. 前往 **[Releases 页面](https://github.com/VGLALALA/ReVictory-RDNA3/releases)**，
-   下载最新的 `.zip`。
-2. 右键 zip，选择 **全部解压缩...**，解压到任意位置。
-3. 将解压出的 **`victory.exe`** 复制到**你的游戏文件夹**，与
-   `game_scarlett_master.exe` 放在一起。
-
-### 3. 准备着色器（一次，以及本版本或显卡驱动每次更新后）
-
-1. 关闭浏览器、Discord 及其他大型程序。
-2. 双击游戏文件夹中的 **`victory.exe`**。**ReVIctory 启动器**会打开。
-3. 点击 **Translate** 并等待完成（数分钟）。
-4. 点击 **Warm used** 并等待完成。
-
-### 4. 游玩一次，然后应用 RX 7000 绘制距离
-
-1. 点击 **Play**。首次启动较慢，显卡驱动构建所需内容时画面可能有一分钟看起来
-   异常。这是正常的。
-2. 当你能在游戏中四处走动后，**退出游戏**并关闭启动器。
-3. 在步骤 2 解压出的文件夹中，点击地址栏，输入 **`powershell`** 并按 **回车**。
-   在蓝色窗口中输入以下内容并按 **回车**：
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\rx7000-settings.ps1
-   ```
-
-   它会显示 *"RX 7000 settings written"*。（以后如需撤销，在同一行末尾加上
-   ` -Undo` 再运行。）
-
-### 5. 游玩
-
-双击 **`victory.exe`** 并点击 **Play**。就这样。以后只需这一步。
-
-## FSR 3、FSR 4 Lite 还是 FSR 4？
-
-在 RX 7900 XTX 上测量，站在同一位置（约每帧 5,400 次绘制），FSR Balanced 并开启
-帧生成：
-
-| 超分器 | 渲染帧数 | 帧时间 | 显卡占用 |
-|---|---|---|---|
-| **FSR 3**（3.1，默认） | **31.7 fps** | 31.5 ms | 96 % |
-| **FSR 4 Lite**（第三方 beta，未包含） | **31.3 fps** | 31.9 ms | 97 % |
-| **FSR 4**（AMD 官方） | 28.3 fps | 35.3 ms | 99 % |
-
-- **在 RX 7000 上 FSR 4 会损失约 11% 的帧数**：这些显卡没有 FP8 单元，而 AMD 的
-  FSR 4 正基于此设计。它比 FSR 3 好看，但更慢。
-- **FSR 4 Lite** 看起来像 FSR 4，开销与 FSR 3 相近。它是他人制作的 beta
-  （[fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides)，
-  文件 `fsr4.1.2-lossy-beta1`），未签名，画面并不完全等同于 AMD 的（镜头转动时
-  细线可能显得更暗，高速车辆可能产生残影）。使用方法：在游戏文件夹中新建名为
-  **`fidelityfx`** 的文件夹，将
-  `%LOCALAPPDATA%\revictory\fidelityfx-2.4.0` 中的文件复制进去，用 beta 的文件
-  替换 `amd_fidelityfx_upscaler_dx12.dll`，然后在启动器中选择
-  **FSR version: FSR 4**。删除该文件夹即可恢复。
-- **FSR 3** 是默认值，因为它快且无需额外内容。
-
-## DLSS 5 神经渲染（以及可选的 DLSS 5 SR / DLSS-G）
-
-本构建通过 [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-（`dlss5nr_runtime.dll` 基于 ZLUDA/HIP）在 AMD Radeon GPU 上集成了 NVIDIA 的
-**DLSS 5 神经渲染**（`nvngx_dlssnr.dll`），以及可选的 **DLSS 5 超分**
-（`nvngx_dlss.dll`）和 **DLSS 帧生成**（`nvngx_dlssg.dll`）。
-
-### 推荐的 RX 7000 设置
-- **超分与帧生成**：**AMD FSR 3.1**（或 **FSR 4 Lite**）+ **AMD FSR 帧生成**——
-  100% 原生 Direct3D 12，无 ZLUDA/CPU 同步停顿。
-- **DLSS 5 神经渲染**：打开启动器中的 **DLSS 5** 标签页（或游戏内按 **F1**）：
-  - **Neural rendering scale**：**35%** 或 **50% (Balanced)**
-  - **Execution mode**：**Async (Low Cost)**——在后台线程运行并平滑混合 4 帧
-    （RX 7900 XTX 上每次评估约 27–35 ms）
-  - **Follow motion vectors**：**开**——在 HUD 绘制之前，于帧内进行后置超分，
-    具备完整深度、运动矢量和曝光
-
-### 如何配置 DLSS 5 运行时文件
-1. 从 [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-   下载发布包。
-2. 将其 `OptiScaler\dlss5nr` 文件夹复制到游戏文件夹，命名为 `dlss5nr`，与
-   `victory.exe` 放在一起（或在 **DLSS 5** 标签页用 **BROWSE** 指向
-   `dlss5nr_runtime.dll`）。
-3. 启动 `victory.exe`，打开 **DLSS 5** 标签页，确认检查器显示
-   **RUNTIME DLL: Found** 和 **DLSS NR DLL: nvngx_dlssnr.dll ready**，然后启用
-   **Neural rendering scale**。
-
-### 高级环境变量开关
-- **DLSS 5 神经渲染**：`VICTORY_DLSS5=0.25..1.0`、
-  `VICTORY_DLSS5_MODE=async|sync`、`VICTORY_DLSS5_STYLE=0|1|2`、
-  `VICTORY_DLSS5_STRENGTH=0.0..2.0`、`VICTORY_DLSS5_FOLLOW_MOTION=0|1`、
-  `VICTORY_DLSS5_BLEND_FRAMES=0..8`、`VICTORY_DLSS5_DIR=<path>`
-- **DLSS 5 超分**（实验性，通过命令列表拆分替代 FSR）：`VICTORY_DLSS_SR=1`
-  （或 `j`/`k`/`l`/`m`）、`VICTORY_DLSS_SR_PRESET=auto|j|k|l|m`、
-  `VICTORY_DLSS_SR_SHARPNESS=0.0..1.0`
-- **DLSS 帧生成**（实验性，替代 FSR FG）：`VICTORY_DLSSG=1..5`（2x–6x）、
-  `VICTORY_DLSSG_DIR=<path>`
-
-## 游戏内
-
-| 按键 | 作用 |
-|---|---|
-| **F1** | ReVIctory 菜单：帧生成、帧率限制、FSR、光照等 |
-| **F3** | 数值面板：每秒帧数、显卡占用 |
-| **F6 / F7** | 间接光变暗 / 变亮（光追光照的替代方案） |
-
-## 启动器设置说明
-
-你无需更改任何内容：这些已是默认值。
-
-| 设置 | RX 7000 取值 | 原因 |
-|---|---|---|
-| Upscaler | **FSR Balanced**（1270p 到 4K） | 限制帧数的是显卡；如果你的卡吃力，选 *FSR Performance* |
-| FSR version | **FSR 3** | RX 7000 没有 FSR 4 硬件；AMD 的 FSR 4 可运行，但开销更大 |
-| Frame generation | **开** | 屏幕帧数约翻倍 |
-| Frame cap | **60 fps** | |
-| Console | **Xbox Series X** | |
-| Ray-traced lighting | **关** | 会使帧率减半 |
-| Fast renderer、Larger streaming limits、Software page table | **开** | |
-| Worker threads | **Auto** | 8 核处理器上绝不要用 *Max*：会卡顿 |
-| Launch overrides | `VICTORY_CARD_AWAKE=0;VICTORY_TITLE_QUALITY=...` | RX 7000 调整项；保持不动 |
-
-## 出问题时
-
-| 问题 | 解决方法 |
-|---|---|
-| 身体缺失、尖刺形状、F3 显示 "Pipelines ... compiling" | 等一分钟，或关闭游戏并在启动器点击 **Warm used** |
-| 帧率掉到 5-10 fps 并持续很久 | 将 **Worker threads** 改回 *Auto* |
-| 运行一段时间后游戏关闭或严重卡顿 | 检查页面文件（步骤 1）；关闭其他大型程序 |
-| 室内过亮或反射过强 | 按 **F6**，或 **F1** 的 *Lighting* 页面；或在 *Launch overrides* 中加入 `;VICTORY_REFLECT_STANDIN=0` |
-| 更改设置后一切都不对 | 在启动器点击 **RESTORE DEFAULTS** |
-| 其他问题 | 在启动器点击 **Logs**，查看 `launcher-output.txt` |
-
-## 自行构建（进阶）
-
-安装 [Rust](https://rustup.rs/) 和 Visual Studio Build Tools（*使用 C++ 的桌面
-开发*），然后在此文件夹中：
+从[本仓库 Releases](https://github.com/NootNoot1234/ReVictory-RDNA2/releases)
+获取已发布构建（若有），或在 Windows 使用固定 Rust 工具链编译。游戏文件和派生缓存必须放在
+源代码仓库外，且需自行合法提供。启动 `victory.exe`，选择游戏，先进入世界一次，然后关闭游戏及启动器。
 
 ```powershell
-cargo build --locked --release -p victory
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\rx6000-settings.ps1 -VramTier 16
+# 恢复首次运行前的设置：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\rx6000-settings.ps1 -Undo
 ```
 
-产物为 `target\release\victory.exe`。项目的其他一切内容（脚本、开关、工作原理、
-光线追踪、工具）见原始 README：
-[docs/README-upstream.md](docs/README-upstream.md)。
+| 档位 | 桌面显卡示例 | LOD / 草地 | 纹理池 / 流式批次 | BAR 窗口上限 |
+|---|---|---|---|---|
+| 8 GB | RX 6600 / 6600 XT / 6650 XT | 0.30 / 0.35 | 3072 MiB / 24 | 256 MiB |
+| 12 GB | RX 6700 XT / 6750 XT | 0.35 / 0.45 | 4096 MiB / 32 | 512 MiB |
+| 16 GB | RX 6800 / 6800 XT / 6900 XT / 6950 XT | 0.45 / 0.50 | 5120 MiB / 32 | 1024 MiB |
 
-## 致谢
+这些是保守起点，不是已测最优值。8 GB 建议先选 1080p 输出，12 GB 先选 1440p；
+继承的启动器默认输出为 4K，并不代表 8 GB 显卡适合 4K。
 
-本版本基于 ReTerryDavis 的 [ReVIctory](https://github.com/ReTerryDavis/ReVIctory)，
-后者又基于 Marvisak 的 [VIctory](https://github.com/Marvisak/VIctory) 及其 README
-致谢的各个 fork 与人员（[docs/README-upstream.md](docs/README-upstream.md#credits)）。
-RX 7000 调优与 DLSS 5 集成由 **VGLALALA** 维护；DLSS 5 运行时桥接使用
-[RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
-（MIT）；标题 watchdog 开关来自
-[Leonida Continued](https://github.com/ProjectLeonida/mandy)（GPL-3.0）。
+不指定档位时，通过 CIM 识别单张已知桌面卡型号，不使用会截断的 32 位 `AdapterRAM`。
+多显卡、未知型号、移动/OEM 或 10 GB RX 6700 需手动选择合适档位。
+`-DataDir` / `-LauncherDir` 支持自定义目录。脚本只修改游戏 XML 和本地启动器文件，
+不修改系统环境变量、驱动注册表或电源计划；首次备份不会被重复执行覆盖。
+旧 `rx7000-settings.ps1` 仅为兼容入口，不再应用 RX 7000 设置，也不恢复旧备份。
 
-## 许可证
+## 架构安全与线程
 
-GPL-3.0-or-later，与 VIctory 一致。见 [LICENSE](LICENSE)。启动器携带的 AMD
-FidelityFX 文件属于 AMD，采用 MIT 许可证（见
-[docs/asset-policy.md](docs/asset-policy.md)）。
+- RDNA 2 的 Wave32 放宽仅用于 **至少 64 个声明的 guest VGPR、无 LDS、无跨半波通信**的
+  Wave64 计算着色器。guest VGPR 是压力估计，不是驱动最终寄存器数或溢出测量。
+  低压力程序保持 Wave64；跨半波/LDS 程序保持原生 Wave64，不套用 RDNA 3 双发射假设。
+- 新缓存键包含架构和波策略版本；从 RDNA 3 切换后首次重建是正常现象。
+- AVX-512 仅用于局部目标特性函数，并经运行时检测；空间剔除同时检查 AVX2/FMA 尾部路径。
+- Auto 列表/辅助线程：6 逻辑核 **3/1**，8 核 **4/2**，12 核 **6/3**，14 核 **7/3**，
+  16 核 **8/4**，24+ 核最高 **12/6**。实验性列表拆分和提交核心隔离始终默认关闭。
+- BAR admission 仍位于显存驻留线下；4 MiB 根视图跨界修复默认开启（1024 KiB reach）。
+
+## DLSS 5 Neural（高级实验功能）
+
+保留 [RedDukeDev/dlss5-nr-amd-custom](https://github.com/RedDukeDev/dlss5-nr-amd-custom)
+的 HIP/ZLUDA 运行时桥接和 Neural 页签，**默认关闭**。`gfx103x` 没有 RDNA 3 WMMA 加速，
+预期单次评估延迟显著高于 RX 7900 XTX；这不是已测 RX 6000 延迟数据。异步推理仍占用 GPU。
+模型、运行时需自行按上游说明安装；它不等于 NVIDIA DLSS 超分或 NVIDIA 补帧。
+
+## 编译与验证
+
+```powershell
+cargo check --workspace --locked
+cargo build --locked --release -p victory
+cargo test --workspace --locked
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\rx6000-settings.ps1
+```
+
+当前编辑环境没有 Rust、PowerShell、Windows D3D12 或 RX 6000 GPU，不能宣称上述命令已通过。
+请在 Windows / CI 执行，再进行实机稳定性和帧时间测试。
+
+感谢 **VGLALALA/ReVictory-RDNA3**、**ReTerryDavis/ReVIctory**、**Marvisak/VIctory**。
+工程代码遵循 [GPL-3.0](LICENSE)，第三方 SDK 和外部桥接保留各自许可证。
+[历史调优记录](docs/my-pc/README.md) 仅供溯源，不代表当前 RX 6000 建议。

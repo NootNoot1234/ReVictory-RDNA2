@@ -140,8 +140,8 @@ pub(crate) fn limited_host_ram() -> bool {
 
 fn limited_for(setting: Option<&str>, total_physical: Option<u64>) -> bool {
     match setting.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
         _ => total_physical.is_some_and(|t| t <= 32 * GIB),
     }
 }
@@ -229,6 +229,9 @@ mod tests {
         assert!(!limited_for(None, None));
         assert!(!limited_for(Some("0"), Some(31 * GIB)));
         assert!(limited_for(Some(" 1 "), Some(64 * GIB)));
+        assert!(limited_for(Some("true"), Some(64 * GIB)));
+        assert!(!limited_for(Some("false"), Some(31 * GIB)));
+        assert!(limited_for(None, Some(32608 * MIB)));
     }
 
     #[test]

@@ -907,7 +907,11 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && (host_max_wave() == 32 || super::wave32_relax()) && (console_lanes || one_wave && s.lds_dwords > 0) {
+            let rdna2_policy = host_max_wave() == 64
+                && super::host_architecture() == super::GpuArchitecture::Rdna2;
+            if wave == 64 && (host_max_wave() == 32 || super::wave32_relax())
+                && (console_lanes || one_wave && s.lds_dwords > 0 || rdna2_policy)
+            {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -917,7 +921,10 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                if !crosses && (s.lds_dwords == 0 || group <= 32)
+                    && (host_max_wave() == 32
+                        || super::host_architecture().relax_wave32(x.native.vgprs, s.lds_dwords, crosses))
+                {
                     wave = 32;
                 } else if host_max_wave() == 32 {
                     // Only emulate 64-lane waves as two exchanging 32-lane waves on
@@ -1020,7 +1027,7 @@ impl<'a> Lower<'a> {
                 tickets = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || one_wave && s.lds_dwords > 0 || rdna2_policy && x.native.wave64 {
                 s.wave_size = Some(wave);
             }
         }

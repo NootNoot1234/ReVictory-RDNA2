@@ -3,7 +3,7 @@
 //! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile.
 //! Other profiles keep the title's own console DLLs. The PC DLL holds
 //! several upscaler versions; the context is made with the one
-//! `VICTORY_FSR_VERSION` asks for ([`FsrVersion`]: the newest FSR 3.1 by
+//! `VICTORY_FSR_VERSION` asks for ([`FsrVersion`]: validated FSR 3.1.6 by
 //! default, `4` for FSR 4.1.2 where the card has it).
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
@@ -567,6 +567,9 @@ fn load(dir: &Path, wanted: FsrVersion) -> Result<(Host, String), String> {
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
     let offered = offered_versions(query, &device)?;
     let (provider_id, version) = choose(offered.clone(), wanted)?;
+    if wanted == FsrVersion::Fsr3_1 && fsr_3_1_patch(&version) != Some(6) {
+        tracing::warn!(%version, "external SDK lacks validated FSR 3.1.6; using a 3.1 compatibility provider");
+    }
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -658,8 +661,12 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
     patch[..digits].parse().ok()
 }
 
-/// The newest FSR 3.1 of those offered, if any.
-fn newest_3_1(offered: &[(u64, String)]) -> Option<usize> {
+/// Prefer validated FSR 3.1.6, otherwise the newest 3.1 compatibility provider.
+fn preferred_3_1(offered: &[(u64, String)]) -> Option<usize> {
+    // Canonical SDK 2.4.0 provider. External SDKs retain 3.1 fallback support.
+    if let Some(at) = offered.iter().position(|(_, name)| fsr_3_1_patch(name) == Some(6)) {
+        return Some(at);
+    }
     offered
         .iter()
         .enumerate()
@@ -669,16 +676,16 @@ fn newest_3_1(offered: &[(u64, String)]) -> Option<usize> {
 }
 
 /// The provider to ask for, of those the SDK offers for the adapter: for
-/// 3.1 the newest FSR 3.1 (even where the card has FSR 4); for 4, FSR 4.1.2
-/// where there is one, otherwise the newest 3.1 (which runs on any D3D12
+/// 3.1 prefer 3.1.6 (otherwise the newest 3.1, never silently 4); for 4,
+/// FSR 4.1.2 where available, otherwise the preferred 3.1 (which runs on any D3D12
 /// card; AMD offers 4 on few). Without one, what was offered is said.
 fn choose(offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, String), String> {
     let at = match wanted {
         FsrVersion::Fsr4 => offered
             .iter()
             .position(|(_, name)| is_fsr_4_1_2(name))
-            .or_else(|| newest_3_1(&offered)),
-        FsrVersion::Fsr3_1 => newest_3_1(&offered),
+            .or_else(|| preferred_3_1(&offered)),
+        FsrVersion::Fsr3_1 => preferred_3_1(&offered),
     };
     if let Some(at) = at {
         return Ok(offered.into_iter().nth(at).unwrap());
@@ -1810,7 +1817,7 @@ mod tests {
     /// 3.1, which is what a card without FSR 4 is offered; with neither,
     /// said so.
     #[test]
-    fn asked_for_4_the_provider_is_4_1_2_or_else_the_newest_3_1() {
+    fn asked_for_4_the_provider_is_4_1_2_or_else_the_preferred_3_1() {
         let four = |names: &[&str]| choose(offered(names), FsrVersion::Fsr4);
         assert_eq!(four(&["3.1.5", "4.1.2", "2.3.4"]), Ok((2, "4.1.2".into())));
         assert_eq!(four(&["4.1.2 (ML)", "3.1.5"]), Ok((1, "4.1.2 (ML)".into())));
@@ -1828,11 +1835,12 @@ mod tests {
         assert_eq!(fsr_3_1_patch("4.1.2"), None);
     }
 
-    /// Asked for 3.1 (the default): the newest 3.1 even where 4 is offered
-    /// (an RDNA4 card); without a 3.1 the run stops, not another version.
+    /// Asked for 3.1 (the default): prefer 3.1.6, otherwise newest 3.1,
+    /// even beside FSR 4; without 3.1 the run stops, not another version.
     #[test]
-    fn asked_for_3_1_the_provider_is_the_newest_3_1_even_beside_4() {
+    fn asked_for_3_1_prefers_validated_patch_even_beside_4() {
         let three = |names: &[&str]| choose(offered(names), FsrVersion::Fsr3_1);
+        assert_eq!(three(&["3.1.7", "3.1.6"]), Ok((2, "3.1.6".into())));
         assert_eq!(three(&["4.1.2", "3.1.5", "2.3.4"]), Ok((2, "3.1.5".into())));
         assert_eq!(three(&["4.1.2", "4.0.3", "3.1.4", "3.1.5"]), Ok((4, "3.1.5".into())));
         assert_eq!(three(&["3.1.9", "4.1.2", "3.1.10"]), Ok((3, "3.1.10".into())));

@@ -1,3 +1,7 @@
+> **Historical upstream tuning record.** These measurements predate the RDNA 2
+> port and must not be presented as RX 6000 results or current recommendations.
+> See [the RDNA 2 guide](../../README.md) for this build.
+
 # Tuning ReVIctory on a Ryzen 7 9800X3D, RX 7900 XTX and 32 GB (2026-12-01)
 
 One afternoon of runs on one PC: what limits a frame on this hardware, what was

@@ -15,7 +15,8 @@
 /victory.toml
 
 # Local developer notes (kept locally only, not tracked in the repository)
-/docs/
+/docs/*
+!/docs/rdna2-port.md
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
