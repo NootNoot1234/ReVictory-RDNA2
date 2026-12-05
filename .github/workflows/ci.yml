@@ -41,7 +41,12 @@ jobs:
       - name: Shader cache regressions (including external append visibility)
         run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '-p', 'victory-gpu', 'shader_cache::tests::', '--locked')
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      - run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '--workspace', '--locked')
+      - name: Full default workspace suite
+        timeout-minutes: 10 # Temporary bound to collect a stalled run's last output.
+        run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '--workspace', '--locked')
+      - name: Default suite failure diagnostics
+        if: failure()
+        run: .\.github\scripts\cargo-ci.ps1 -Report
 
   test-diagnostics:
     name: Diagnostics tests
