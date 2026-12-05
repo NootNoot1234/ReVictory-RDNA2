@@ -1880,3 +1880,42 @@ fn raw_layouts_are_found_or_left_alone() {
     let [a, b, c] = raw_three(twice, start, bytes);
     assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), None);
 }
+
+#[test]
+fn raw_layout_moves_preserve_flags_and_reject_invalid_shifts() {
+    let mut bytes = [0u8; 32];
+    let start = 0x12_3456_7840u64;
+    let flags = 4u64 << 48;
+    bytes[..8].copy_from_slice(&(start | flags).to_le_bytes());
+    bytes[8..12].copy_from_slice(&256u32.to_le_bytes()); // 1024 bytes, dword units
+    let at = bytes.as_mut_ptr() as usize;
+    let layout = RawLayout { len: 32, through: None, address: 0, size: 8, unit: 4 };
+    assert!(!move_by_layout(at, &layout, start, 1024, 2)); // not a whole size unit
+    assert!(!move_by_layout(at, &layout, start, 1024, 1024)); // no empty/underflowed view
+    assert!(!move_by_layout(at, &layout, u64::MAX - 1, 1024, 8));
+    assert!(move_by_layout(at, &layout, start, 1024, 12));
+    assert_eq!(le_u64(&bytes, 0), Some((start + 12) | flags));
+    assert_eq!(le_u32(&bytes, 8), Some(253));
+    assert!(!move_by_layout(at, &layout, start, 1024, 4)); // stale original descriptor
+    assert_eq!(descriptor_at(usize::MAX, &RawLayout { through: Some(8), ..layout }), None);
+}
+
+#[test]
+fn descriptor_writability_is_requeried_after_protection_changes() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+    // SAFETY: private test allocation; protection changes happen only here.
+    unsafe {
+        let at = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert!(writable(at as usize, 32));
+        let mut old = 0;
+        assert_ne!(VirtualProtect(at, 0x10000, PAGE_READONLY, &mut old), 0);
+        assert!(!writable(at as usize, 32));
+        assert_ne!(VirtualProtect(at, 0x10000, PAGE_READWRITE, &mut old), 0);
+        assert!(writable(at as usize, 32));
+        assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+    }
+}

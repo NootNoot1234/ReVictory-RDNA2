@@ -267,11 +267,33 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+// Track a visible, unowned top-level game window while it is alive. Its
+// WS_VISIBLE bit may already be cleared by the time WM_DESTROY arrives.
+static TITLE_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+fn remember_title_window(hwnd: HWND) {
+    // SAFETY: queried only for a window we just created or in its procedure.
+    let candidate = unsafe {
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+        style & wm::WS_CHILD == 0 && style & wm::WS_VISIBLE != 0
+            && wm::GetWindow(hwnd, wm::GW_OWNER).is_null()
+    };
+    if candidate {
+        let _ = TITLE_WINDOW.compare_exchange(0, hwnd as usize, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+fn closes_title(message: u32, wparam: WPARAM) -> bool {
+    (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || matches!(message, wm::WM_CLOSE | wm::WM_DESTROY)
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    remember_title_window(hwnd);
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -287,17 +309,22 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if (message == wm::WM_SHOWWINDOW && wparam != 0) || message == wm::WM_WINDOWPOSCHANGED {
+        remember_title_window(hwnd);
+    }
+    // Close messages are lifecycle events, never overlay input. WM_DESTROY
+    // on hidden helper/test windows must not end the process.
+    if closes_title(message, wparam)
+        && (message != wm::WM_DESTROY || TITLE_WINDOW.load(Ordering::Relaxed) == hwnd as usize) {
+        end_title("window closed", Box::new(|| {}));
+        if message != wm::WM_DESTROY { return 0; }
+        // Let the original procedure release window resources as well.
+    }
     // The overlay's keys (F1 menu, F3 HUD) and, while its menu is open, the
     // keyboard and the mouse: the title sees none of them then.
     #[cfg(windows)]
     if let Some(answer) = victory_gpu::overlay::input::message(hwnd as isize, message, wparam, lparam) {
         return answer;
-    }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
-        return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
@@ -354,6 +381,20 @@ extern "system" fn window_proc(
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // This watchdog deliberately shares no mutex with finish()/cache save.
+    // The old suspend deadline waited on finish's mutex if saving stalled,
+    // leaving an invisible process alive indefinitely. No logging/allocations
+    // after the sleep: their locks might be the reason cleanup is stuck.
+    if std::thread::Builder::new().name("victory-close-deadline".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        // SAFETY: the current process only; all its remaining threads end.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }).is_err() {
+        // Without a watchdog we cannot promise a bounded shutdown.
+        // SAFETY: only this process, in response to its close request.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
         return;
     }
     let constrain = constrained().clone();
@@ -454,9 +495,20 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Compiled host pipelines kept for the next run.
+    #[cfg(windows)]
+    {
+        let maps = super::xmem::shutdown_workers(Duration::from_millis(250));
+        let pending = victory_gpu::pipeline::shutdown_workers(Duration::from_millis(750));
+        tracing::info!(pending_workers = pending, pending_mapping_workers = maps,
+            "shutdown: saving pipeline cache");
+    }
+    // Complete and seal normal tracing *before* cache I/O, which can hang.
+    // The watchdog can then end the process without cutting a tracing line.
+    victory_core::logging::shutdown();
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    victory_core::last_words::breadcrumb(format_args!("SHUTDOWN cache save finished; terminating current process"));
+    victory_core::last_words::flush();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -484,6 +536,15 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn all_close_routes_request_the_same_lifecycle() {
+        assert!(closes_title(wm::WM_CLOSE, 0));
+        assert!(closes_title(wm::WM_DESTROY, 0));
+        assert!(closes_title(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1));
+        assert!(!closes_title(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!closes_title(wm::WM_PAINT, 0));
+    }
 
     #[test]
     fn registrations_come_and_go() {

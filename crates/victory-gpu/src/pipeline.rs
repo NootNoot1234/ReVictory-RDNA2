@@ -946,11 +946,19 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+/// Stop accepting pipeline work and join responsive workers before the
+/// final cache save. Returns workers still inside a driver call.
+#[cfg(windows)]
+pub fn shutdown_workers(timeout: std::time::Duration) -> usize {
+    make::shutdown(timeout)
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    crate::shader_cache::flush();
 }
 
 #[cfg(test)]

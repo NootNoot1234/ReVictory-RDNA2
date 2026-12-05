@@ -15,7 +15,8 @@
 //! The default budget is half a second per title frame. A pass the title
 //! runs only once and whose pipeline takes longer is lost. Passes over the
 //! screen (no vertex input, no depth) have workers and a longer budget of
-//! their own ([`screen_budget`]): the title fills its lighting tables with
+//! their own ([`screen_budget`]); compute shares that critical budget and is
+//! queued at creation even on cold runs. The title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
 //! its end (run textures-d2, the first after a new translation; Belobug
@@ -41,6 +42,7 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    misses: AtomicU64,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
 }
@@ -81,6 +83,7 @@ impl Pending {
             made,
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            misses: AtomicU64::new(0),
         }
     }
 
@@ -110,6 +113,10 @@ impl Pending {
                 made
             };
             let _ = self.made.set(made);
+            let ok = self.made.get().is_some_and(Option::is_some);
+            tracing::info!(key = self.key, shaders = ?self.shaders, ok,
+                missed_uses = self.misses.load(Ordering::Relaxed),
+                "host pipeline compile completed");
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -352,7 +359,6 @@ fn lost(slot: usize) {
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
 /// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
@@ -388,8 +394,9 @@ fn wait_budget() -> Duration {
     Duration::from_millis(crate::live::PIPELINE_WAIT_MS.get().max(0.0) as u64)
 }
 
-/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// As [`wait_budget`], shared by compute and screen passes
+/// (`VICTORY_SCREEN_WAIT_MS`, 10 s; 0: like the others).
+/// No extra per-compute timeout: stay below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -423,7 +430,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get().and_then(Option::as_ref);
+    if made.is_none() {
+        if p.misses.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(key = p.key, shaders = ?p.shaders,
+                reason = ?missing(p), queued = p.queue_state.load(Ordering::Relaxed),
+                "host pipeline unavailable at use (pending is not a PSO failure)");
+        }
+    } else if p.misses.load(Ordering::Relaxed) != 0 && p.misses.swap(0, Ordering::Relaxed) != 0 {
+        tracing::info!(key = p.key, shaders = ?p.shaders,
+            "host pipeline recovered after missed uses");
+    }
+    made
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -433,10 +451,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// At pipeline creation, queue compute immediately, or graphics used by an
+/// earlier run (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    // A compute pass may run just once (culling/indirect arguments/LUTs).
+    // Queue at creation even on a cold cache, never compile on the title thread.
+    if p.made.get().is_none() && !p.shaders.is_empty()
+        && (is_compute(&p.shaders) || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -519,9 +540,15 @@ fn take_frame_budget(spent: &mut (u64, Duration), frame: u64, budget: Duration, 
     left
 }
 
+fn is_compute(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [s] if s.stage == "compute")
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    // Compute shares the existing critical-pass budget with screen bakes,
+    // not an extra per-pipeline timeout (45 new PSOs must not mean 450 s).
+    let screen = (p.screen || is_compute(&p.shaders)) && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -557,7 +584,7 @@ fn wait(p: &Pending, frame: u64) {
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
-            "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+            "a compute or screen pass was waited for (shared VICTORY_SCREEN_WAIT_MS budget)"
         );
     }
     {
@@ -677,7 +704,7 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if STOPPING.load(Ordering::Acquire) || p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
     if !workers() {
@@ -687,6 +714,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPPING.load(Ordering::Acquire) { return; }
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -710,16 +738,17 @@ fn effective_slow_limit(base_limit: usize, _nvidia_mode: bool, has_loaded_blob: 
     if has_loaded_blob { usize::MAX } else { base_limit }
 }
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if STOPPING.load(Ordering::Acquire) { return None; }
         let limit = effective_slow_limit(
             slow_limit(),
             victory_shader::emit::nvidia_mode(),
             super::library::has_loaded_blob(),
         );
         if let Some(p) = queue.pop(screens_only, limit) {
-            return p;
+            return Some(p);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -767,6 +796,7 @@ fn workers() -> bool {
 /// Starts one worker: one for passes over the screen alone, or one of the
 /// others.
 fn spawn_worker(screens_only: bool) -> bool {
+    if STOPPING.load(Ordering::Acquire) { return false; }
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     if slot >= MAX_SLOTS {
         tracing::error!(slot, "compiler guard lifetime worker limit reached; refusing an untracked replacement");
@@ -787,7 +817,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
-                let p = next(screens_only);
+                let Some(p) = next(screens_only) else { break };
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
@@ -806,12 +836,40 @@ fn spawn_worker(screens_only: bool) -> bool {
                 }
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "no pipeline worker");
-        false
-    } else {
-        true
+    match spawned {
+        Err(e) => {
+            tracing::warn!(error = %e, "no pipeline worker");
+            false
+        }
+        Ok(worker) => {
+            WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(worker);
+            true
+        }
     }
+}
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Wake idle workers and let active driver calls finish, within a deadline.
+/// A hung driver/parked compiler worker cannot be safely unwound or joined;
+/// the process-level hard deadline covers those, not an unbounded join.
+pub(crate) fn shutdown(timeout: Duration) -> usize {
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        STOPPING.store(true, Ordering::Release);
+        AVAILABLE.notify_all();
+    }
+    let workers = std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let until = Instant::now() + timeout;
+    while workers.iter().any(|w| !w.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut pending = 0;
+    for worker in workers {
+        if worker.is_finished() { let _ = worker.join(); } else { pending += 1; }
+    }
+    pending
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -826,7 +884,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            "host pipelines all made"
+            "host pipeline queue drained (see per-key compile outcomes for failures)"
         );
         tracing::info!("{}", super::library::paths_line());
     }

@@ -18,6 +18,7 @@
 /docs/*
 !/docs/rdna2-port.md
 !/docs/rdna2-first-run.md
+!/docs/rdna2-parity-audit.md
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/

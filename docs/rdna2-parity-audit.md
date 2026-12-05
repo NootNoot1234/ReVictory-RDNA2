@@ -1,0 +1,142 @@
+# RDNA 2 parity, cache integrity and streaming safety audit
+
+## Status and scope
+
+The successful RX 6800 XT run and the manual exit during `cd5aaf9ca7c2d8ee` translation are user-verified observations. An unfinished `PSO BEGIN` at that exit is **not evidence of a crash**.
+
+This is a repository-wide source scan with focused audits of the guest decoder/lowering, host pipeline creation, cache keys/storage, compiler guard, descriptor mutation, streamed-memory mappings and exit paths. It is not an exhaustive proof of all guest instructions or a hardware/long-duration validation. No local Rust, PowerShell, Windows or D3D12 runtime is available.
+
+Two patch files accompany this report:
+
+- `rdna2-parity-incremental.patch`: only this turn's nine source-file changes, against the working tree left by the previous runtime-fix turn.
+- `rdna2-parity-combined.patch`: all fifteen source-file changes against main at `b6a600762d60e5ce88824990f48d247d08e6f918`, including the earlier unpushed runtime fixes. Use this on an otherwise clean matching main checkout.
+
+These are alternatives; do not apply both. The source changes are already applied locally. No new commit or push was made.
+
+## Confirmed defects fixed in this turn
+
+| Path / function | Root cause | Change |
+|---|---|---|
+| `crates/victory-shader/src/emit/architecture.rs`: `host_architecture`, new `architecture_for` | `VICTORY_GPU_ARCH` was documented as an offline hint but took precedence over a successfully detected adapter. A stale `gfx1100` value on Navi 21 selected RDNA3's permissive low-VGPR relaxation and its cache namespace. | Detected architecture wins. The hint applies only while architecture is unknown. Unit tests cover conflicting hints and preserve the exact RDNA2 policy bytes. |
+| `crates/victory-gpu/src/shader_cache.rs`: `ShaderPack::open` | Startup stopped indexing at an incomplete final record but appended subsequent records after the damaged tail. On later launches, scanning stopped at the same point, making the new translations unreachable. | Validate/repair the tail under an OS file lock before appending. Drop this process's startup mapping before truncation. If Windows refuses repair because another process still maps the file, fail closed to the keyed loose cache. |
+| Same file: `ShaderPack::put`, new `PackLock`, `scan_pack_tail`, `append_pack_record` | A process-local mutex did not serialize EOF queries and appends against another game/warmer. A record could be indexed at the wrong offset. | Hold an OS lock across EOF inspection, tail validation and append. Import complete records another writer added since the local cursor. File-backed reads beyond the startup mapping also serialize against writers to avoid Windows lock violations. Mapped hits retain their fast path. |
+| Same file: `cached_with_pack`; `crates/victory-pipeline/src/cache.rs`: new `Cache::store` | Pack write errors were ignored; a successfully translated shader could remain only in memory and need translation again next run. | Report append errors and atomically store the already encoded translation in the loose cache, without rerunning the converter. Existing loose-hit promotion failures retain the original loose copy. |
+| `crates/victory-gpu/src/descriptor/host.rs`: `writable` | A TLS-cached writable virtual-memory range had no lifetime or protection epoch. Driver-owned indirect descriptor memory could later be freed or made read-only while the old answer remained trusted. | Requery `VirtualQuery` for indirect descriptor mutations. This removes stale-cache authorization, not all possible driver-memory lifetime races. |
+| Same file: `descriptor_at`, `move_by_layout`, `move_raw` | Unchecked pointer/GPU-address addition and a missing 48-bit upper-bound check in the known-layout fast path. | Checked addition, rejection of shifts crossing 48 address bits, and preservation of descriptor flag bits and size-unit alignment rules. |
+| `crates/victory-core/src/last_words.rs`: `init`, `record`, new `flush` | Flush-only handles were opened only with `VICTORY_COMPILE_SYNC=1`; normal exit had no explicit operation to synchronize the direct breadcrumb/crash-log handles. | Always preopen separate GENERIC_WRITE flush-only handles. Keep per-record flushing opt-in. Expose an allocation-free, tracing-lock-free final flush. |
+| `crates/victory-gpu/src/pipeline.rs`: `save_pipeline_cache`; `apps/victory/src/run.rs`: `finish_runtime`; `crates/victory-hle/src/modules/lifecycle.rs`: `end` | Final cache/log cleanup did not explicitly synchronize an already opened shader pack and the final direct shutdown breadcrumb. | Flush the initialized pack during final cache saving and flush `last_words` after the last shutdown record. The pack uses a separate write-capable sync handle; append-only handles are never used to overwrite file positions. |
+
+## 1. ISA/backend parity audit
+
+### Guest instructions versus host code generation
+
+- `crates/victory-shader/src/gfx10/mod.rs`, `opcodes.rs`, `fields.rs`: guest decoding is GFX10, including VOP3/VOP3P, DPP/SDWA forms, buffer/image fields and GLC/SLC/DLC decoding.
+- `native.rs`, `ir.rs`, `structure.rs`, `resource.rs`, `emit/lower/*`: decoded guest programs are raised/tracked/lowered to DXIL.
+- `emit/shader.rs`: the emitted container contains DXIL and associated metadata. Native AMD host instruction selection is the D3D12 driver's job.
+- A repository scan found no VOPD or WMMA opcode emission in the guest decoder or lowering. RDNA3 names remain in architecture detection/policy, historical comments, tests and experimental-upscaler help; these are not themselves GFX11 instructions.
+- There is no independent Vulkan/SPIR-V backend in this checkout to patch. References to vkd3d concern external D3D12 compatibility; Vulkan driver behavior beneath vkd3d is outside this source audit.
+
+**Conclusion:** no confirmed GFX11-only native instruction emitter was found. The concrete RDNA3 policy leak was the environment-override precedence above, now fixed. This is not a claim that every guest opcode or driver compilation succeeds.
+
+### Registers, waves and LDS
+
+Relevant paths/functions:
+
+- `native.rs`: native-program parsing, CS metadata and `lds_bytes`; guest VGPR count uses the guest's wave-dependent allocation granules.
+- `spill.rs`: `build`/`user_data` rewrite the guest's spilled user-data table. This is not a measurement or implementation of the host driver's physical register spilling.
+- `emit/lower/mod.rs`: `Lower::new` wave selection. On native Wave64 hardware, `GpuArchitecture::relax_wave32` gates relaxation; cross-half operations, mask-as-data and LDS requirements prevent the unsafe relaxation path.
+- `emit/architecture.rs`: RDNA2 remains `VGPR >= 64`, LDS zero, no cross-half dependence. RDNA3's more permissive case is kept isolated.
+- `emit/shader.rs`: LDS is emitted as DXIL group-shared memory; the driver allocates native registers/scratch.
+
+The patch does not lower the 64-VGPR threshold, add split-wave LDS exchanges to AMD native Wave64, globally enable native CPU tuning/AVX512, or claim a spill/occupancy improvement. Guest register counts are only a pressure proxy. Measuring real Navi 21 occupancy, scratch traffic and spills requires generated ISA/profiling on the device.
+
+### Barriers and cache coherency
+
+Relevant paths:
+
+- `gfx10/fields.rs`: guest cache-bit decoding; these are not GFX11 flag words passed through to the host driver.
+- `emit/lower/memory.rs`: `find_coherent`, raw memory handles, atomic-return semantics.
+- `emit/lower/image_buf.rs`: buffer/image lowering, GLC-dependent atomic result behavior and coherent UAV handles.
+- `emit/lower/mod.rs`: `s_barrier` lowering to DXIL barrier modes and existing control-flow/convergence handling.
+- `victory-gpu/src/list.rs`: `host_barrier`, `barrier`, `barrier_groups`; `host.rs`: resource/UAV synchronization.
+
+There is **not** a literal one-to-one mapping of every GLC/SLC/DLC bit to a host hardware bit. In particular, some guest cache-maintenance operations are modeled as scheduling/cache operations rather than distinct emitted hardware instructions, and the coherent-resource detection is selective. The source audit alone cannot certify every image, polling loop, cache-invalidation or cross-dispatch visibility case in the title. No blanket extra barrier or fast-math/volatile change was introduced to disguise that uncertainty. These remain targeted conformance-test/hardware-trace questions, not established GFX11 leftovers.
+
+### Raw buffer descriptors across stages
+
+`victory-gpu/src/descriptor/host.rs` is a common descriptor path, not a pixel-only workaround. `RawLayout` is discovered and copy-tested against the current driver's descriptor representation instead of assuming an RX 7900 layout. Unknown/ambiguous layouts fail the probe; indirect descriptor support retains its existing stricter trial checks.
+
+The new safety tests cover high flag-bit preservation, dword-sized length units, rejection of misaligned/empty/stale/overflowing shifts, pointer overflow, and protection changes after an initial successful writable query. The known-layout path still allows representable sub-dword shifts; no unconditional four-byte shift requirement was added there.
+
+### Compiler guard boundaries
+
+`pipeline/make.rs`: `guard_start`, `compiler_crashed`, `lost` protect registered compiler workers for low-address access violations. The handler does not allocate or log; the watcher quarantines the keyed pipeline and replaces the worker. The lifetime slot bound remains enforced.
+
+This is not process isolation. It does not recover arbitrary faults on driver-internal threads, all exception types, or a driver lock retained by a parked worker. The guard was not broadened in response to the manual exit.
+
+## 2. Cache hit rate and live translation
+
+`shader_cache.rs::build` includes the translator version/format, loop/group behavior, relevant environment switches, optimizer flags, effective device capabilities, host settings, `CACHE_ABI`, and `wave_policy_key`. Per-container keys then include the container bytes; masked variants add their own policy identity.
+
+`pipeline/library.rs::active_names`, `namespace_names`, `name` isolate the pipeline library by adapter and translation fingerprint and key PSOs by root blob, shader bytes and graphics state. `pipeline/host.rs::GraphicsState::describe` serializes semantic input names/fields rather than their pointer addresses. No arbitrary sampler limit or weakening of root-key hashing was added.
+
+The default key policy remains:
+
+- ABI: `ReVictory-RDNA2/cache-v3`
+- policy: `52 44 4e 41 03 02 40 01`
+- translator version: 21
+
+The persistence/descriptor fixes do not change translated shader output. No global version/policy bump was made that would discard existing valid translations. With a conflicting offline architecture hint, the corrected runtime now uses the detected adapter's existing namespace; incorrectly hinted old entries are not relabeled as safe RDNA2 entries.
+
+One remaining source of **overpartitioning**, not a proven collision, is that several legacy environment switches are keyed by their raw text, so unset versus explicitly spelling an equivalent default can select different keys. This patch does not silently canonicalize them or mix their existing caches: doing that safely needs a compatibility/migration strategy. Use identical translation settings for offline warming and play and compare the existing translation fingerprint logs.
+
+The earlier unpushed runtime changes are preserved in the combined patch:
+
+- `pipeline/make.rs::early`: queue compute at pipeline creation, including cold runs.
+- `ready`/`wait`: use guarded workers, promote requested work, and share the bounded critical-pass budget with compute rather than assigning ten seconds to each of dozens of new PSOs.
+- Per-key completion, pending/failure and recovery logging distinguishes a genuine miss from a refused PSO.
+
+This cannot eliminate compilation for a shader container never seen by the offline corpus/cache, nor replay a one-off command already dropped after a timeout. The specific `cd5aaf9ca7c2d8ee` container and complete runtime trace were not provided. No claim is made that every terrain shader has been precompiled or that all live stutter is gone.
+
+## 3. Terrain streaming and process safety
+
+`modules/xmem.rs::XMemVirtualAlloc`, `make_sections`, `section_lengths`, `section_pages_most`, mapping/free paths:
+
+- Protection `0x4` is PAGE_READWRITE, not evidence of a failed GPU capability or a GFX11 cache flag.
+- Reservations/placeholders, physical backing and commitment are distinct. The section path reserves backing and commits on demand; section sizing defaults to 64 MiB where the existing allocation policy splits large requests.
+- Placeholder coalescing is already implemented in `show`/free paths. No new arbitrary section split or eager multi-GiB commitment was introduced based only on `.ttpf` names.
+
+`modules/xmem/soft.rs`: the existing busy/mapping/remap notification discipline remains. The carried-forward changes set sequential read-ahead to eight 64-KiB pages by default, stop at holes/busy/mapped entries, deduplicate queued maps and continue across consumed windows. Explicit `VICTORY_SOFT_AHEAD=0` remains supported. These changes need sustained working-set, commit, VAD/placeholder and frame-time measurements; fewer faults alone do not prove lower total CPU time or absence of fragmentation.
+
+`pipeline/known.rs::others_of_this_executable` counts by executable filename. It does not prove that the other process is a zombie or even uses D3D12. No process is killed by name, and AMD's driver-cache policy is not overridden. The new pack locks protect concurrent writers; they do not prevent driver-cache eviction or merge all concurrent PSO-library saves. Avoid overlapping warm/game sessions when measuring hit rate.
+
+The carried-forward close fix handles SC_CLOSE/WM_CLOSE/tracked game-window destruction, requests bounded compiler/mapping worker cleanup, seals complete tracing events, and has an independent five-second hard-exit deadline. This turn additionally flushes the actual direct `last_words` handles after the final breadcrumb. A stuck driver/I/O call may still require forced process termination; this is not a promise that arbitrary title/driver threads are cooperatively joinable or that power-loss durability can be guaranteed after a failed flush.
+
+## Validation
+
+Added Rust regression coverage:
+
+1. Conflicting offline architecture hints and exact RDNA2 policy bytes.
+2. Torn pack header/payload tails, repair, append and reopen visibility.
+3. Independent pack handles appending concurrently, with all keys readable after reopen.
+4. Injected pack-write failure persisting loose data without translating twice.
+5. Raw descriptor shift/flag/overflow cases and writability after protection changes.
+
+Local checks:
+
+- Syntax/UTF-8 parsing of the changed Rust sources and whitespace checks.
+- Independent file-format/process-lock model reproduced the old hidden-record failure, indexed 128 records from two locked processes correctly, and repaired incomplete header/payload tails. This model is **not execution of the Rust implementation**.
+- The file-lock APIs used are stable since Rust 1.89; the repository pins a newer toolchain.
+
+Not run: Rust type checking, Clippy, repository tests, PowerShell tests, Windows hook installation, RX 6800 XT ISA/occupancy profiling or a long terrain-streaming session. `cargo`, `rustc` and `pwsh` are unavailable locally.
+
+Required Windows checks:
+
+```powershell
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --all-features --locked -- --test-threads=1
+```
+
+For the next controlled play session: keep optimizer/wave/upscaler settings fixed; compare the translation fingerprint used for warming and play; correlate each reported shader key's miss/completion/recovery; compare read-ahead 0 versus 8; track fault CPU time, commit, working set and mapping queues over repeated terrain transitions; test each close route and verify the exact game PID exits. A deliberately interrupted compilation should be classified by the close/exit records, not treated as an unexplained crash.

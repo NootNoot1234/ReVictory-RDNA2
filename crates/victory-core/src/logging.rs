@@ -11,7 +11,7 @@
 //! logs info and above whatever the filter asks for.
 
 use std::fmt;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 use std::sync::OnceLock;
 
 use tracing::{Event, Level, Subscriber};
@@ -101,22 +101,69 @@ pub fn init(default_level: &str) {
     let filter = build_filter(default_level, log_env.as_deref(), stats);
     let stderr_ansi = std::io::stderr().is_terminal();
 
+    let file = log_file();
+    let ansi = stderr_ansi && file.is_none();
+    let _ = OUTPUTS.set(std::sync::Mutex::new(Outputs { file, closed: false }));
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .event_format(CompactFormat)
-                .with_ansi(stderr_ansi)
-                .with_writer(std::io::stderr),
+                .with_ansi(ansi)
+                .with_writer(output_writer),
         )
-        .with(log_file().map(|file| {
-            tracing_subscriber::fmt::layer()
-                .event_format(CompactFormat)
-                .with_ansi(false)
-                .with_writer(std::sync::Mutex::new(file))
-        }))
         .try_init();
+}
+
+// One guard spans a whole formatted event, not each fragment. Shutdown
+// takes the same lock, waits for an in-flight line, and seals both sinks so
+// background producers cannot start another partial line during termination.
+struct Outputs {
+    file: Option<std::fs::File>,
+    closed: bool,
+}
+impl Outputs {
+    fn seal(&mut self) {
+        self.closed = true;
+        if let Some(file) = self.file.take() { let _ = file.sync_all(); }
+    }
+}
+static OUTPUTS: OnceLock<std::sync::Mutex<Outputs>> = OnceLock::new();
+
+struct OutputWriter<'a>(std::sync::MutexGuard<'a, Outputs>);
+
+fn output_writer() -> OutputWriter<'static> {
+    OutputWriter(OUTPUTS.get_or_init(|| std::sync::Mutex::new(Outputs {
+        file: None, closed: false,
+    })).lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl std::io::Write for OutputWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.0.closed {
+            if let Some(file) = &mut self.0.file { file.write_all(bytes)?; }
+            std::io::stderr().lock().write_all(bytes)?;
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(file) = &mut self.0.file { file.flush()?; }
+        std::io::stderr().lock().flush()
+    }
+}
+
+/// Finish the current event, seal tracing's sinks and flush the run log.
+/// Call before forcibly ending threads, never from an exception handler or
+/// while holding another logging guard. A separate hard-exit watchdog must
+/// cover a producer/I/O that never releases the lock.
+pub fn shutdown() {
+    if let Some(outputs) = OUTPUTS.get() {
+        let mut outputs = outputs.lock().unwrap_or_else(|e| e.into_inner());
+        outputs.seal();
+        let _ = std::io::stderr().lock().flush();
+        let _ = std::io::stdout().lock().flush();
+    }
 }
 
 /// Compact human-readable log formatter:
@@ -306,6 +353,24 @@ fn log_file() -> Option<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_writer_keeps_complete_lines_and_rejects_late_producers() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shutdown.log");
+        let outputs = std::sync::Mutex::new(Outputs {
+            file: Some(std::fs::File::create(&path).unwrap()), closed: false,
+        });
+        {
+            let mut writer = OutputWriter(outputs.lock().unwrap());
+            writer.write_all(b"shutdown test: ").unwrap();
+            writer.write_all(b"complete event\n").unwrap();
+        }
+        outputs.lock().unwrap().seal();
+        OutputWriter(outputs.lock().unwrap()).write_all(b"late partial event").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"shutdown test: complete event\n");
+    }
 
     #[test]
     fn maps_verbose_targets_to_short_tags() {

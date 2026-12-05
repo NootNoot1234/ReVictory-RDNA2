@@ -7199,7 +7199,7 @@ pub fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32
         // Not that descriptor: as this host's were found to be, if they were.
         return move_raw_probed(at, start, bytes, by);
     }
-    let moved = start + u64::from(by);
+    let Some(moved) = start.checked_add(u64::from(by)).filter(|m| m >> 48 == 0) else { return false };
     // SAFETY: this thread's own slot (it has slots of its own: the caller
     // asks only for those), read just now.
     unsafe {
@@ -7311,17 +7311,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Whether `[at, at + len)` is committed memory that is read and written
-/// like any other (asked of the system; this thread's last answer is kept).
+/// like any other (asked anew; driver memory has no stable lifetime token).
 fn writable(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery};
-    thread_local! {
-        static KNOWN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    }
+    // Driver-owned indirect descriptors may be freed or reprotected between
+    // calls. A TLS "writable region" without a lifetime/epoch is unsafe.
     let Some(end) = at.checked_add(len) else { return false };
-    let (from, to) = KNOWN.get();
-    if at >= from && end <= to {
-        return true;
-    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -7330,11 +7325,10 @@ fn writable(at: usize, len: usize) -> bool {
         return false;
     }
     let from = info.BaseAddress as usize;
-    let to = from + info.RegionSize;
+    let Some(to) = from.checked_add(info.RegionSize) else { return false };
     if at < from || end > to {
         return false;
     }
-    KNOWN.set((from, to));
     true
 }
 
@@ -7342,7 +7336,7 @@ fn writable(at: usize, len: usize) -> bool {
 fn descriptor_at(at: usize, layout: &RawLayout) -> Option<usize> {
     let Some(through) = layout.through else { return Some(at) };
     let mut pointer = [0u8; 8];
-    crate::host::read_into((at + through) as *const u8, &mut pointer)
+    crate::host::read_into(at.checked_add(through)? as *const u8, &mut pointer)
         .then(|| u64::from_le_bytes(pointer) as usize)
         .filter(|p| *p >= 1 << 16 && p.is_multiple_of(4))
 }
@@ -7364,8 +7358,8 @@ fn raw_shows(at: usize, layout: &RawLayout, start: u64, bytes: u32) -> Option<us
 /// from `start`, and one reached through a pointer only in memory that is
 /// surely there to write. False: not moved, and nothing written.
 fn move_by_layout(at: usize, layout: &RawLayout, start: u64, bytes: u32, by: u32) -> bool {
-    let moved = start + u64::from(by);
-    if by >= bytes || moved >> 48 != 0 || !by.is_multiple_of(layout.unit) {
+    let Some(moved) = start.checked_add(u64::from(by)) else { return false };
+    if by >= bytes || start >> 48 != 0 || moved >> 48 != 0 || !by.is_multiple_of(layout.unit) {
         return false;
     }
     let Some(descriptor) = raw_shows(at, layout, start, bytes) else { return false };
