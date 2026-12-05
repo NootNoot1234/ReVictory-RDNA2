@@ -13,8 +13,14 @@ try {
         # Remove terminal control sequences before creating a workflow command.
         $tail = $tail -replace '\x1b\[[0-9;]*m', ''
         if ($tail.Length -gt 24000) { $tail = $tail.Substring($tail.Length - 24000) }
-        $tail = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-        Write-Output "::error title=Cargo diagnostic excerpt::$tail"
+        # Check annotations truncate messages at 4096 characters. Publish the
+        # last chunk first so the actual failure survives annotation limits.
+        for ($end = $tail.Length; $end -gt 0; $end -= 3000) {
+            $start = [Math]::Max(0, $end - 3000)
+            $chunk = $tail.Substring($start, $end - $start)
+            $chunk = $chunk.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=Cargo diagnostic excerpt ending at ${end}::$chunk"
+        }
     } else {
         Select-String -LiteralPath $log -Pattern 'test shader_cache::tests::(external_pack_append_is_a_hit_without_a_local_write|lookup_imports_complete_records_but_does_not_truncate_a_partial_tail) \.\.\. ok' |
             ForEach-Object { Write-Output ("::notice title=Shader cache regression passed::{0}" -f $_.Line.Trim()) }

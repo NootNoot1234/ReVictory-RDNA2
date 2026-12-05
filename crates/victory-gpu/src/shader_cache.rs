@@ -173,12 +173,28 @@ struct ShaderPack {
 struct PackLock<'a>(&'a mut File);
 impl<'a> PackLock<'a> {
     fn new(file: &'a mut File) -> std::io::Result<Self> {
-        file.lock()?;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: an open synchronous handle; the stack OVERLAPPED stays live
+        // until LockFileEx returns. Lock beyond EOF too, serializing appends.
+        let locked = unsafe {
+            LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK, 0, u32::MAX, u32::MAX, &mut overlapped)
+        };
+        if locked == 0 { return Err(std::io::Error::last_os_error()); }
         Ok(Self(file))
     }
 }
 impl Drop for PackLock<'_> {
-    fn drop(&mut self) { let _ = self.0.unlock(); }
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: the same live handle and full range locked in new().
+        unsafe { UnlockFileEx(self.0.as_raw_handle(), 0, u32::MAX, u32::MAX, &mut overlapped) };
+    }
 }
 
 /// Scan record boundaries, never interpreting an incomplete final record.
