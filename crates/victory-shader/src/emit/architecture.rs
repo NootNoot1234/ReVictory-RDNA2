@@ -1,4 +1,7 @@
 //! Architecture-specific wave policy, independent of the Windows host probe.
+/// Cache ABI shared by the translator, packed store and pipeline libraries.
+pub const CACHE_ABI: &[u8] = b"ReVictory-RDNA2/cache-v3";
+
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +76,7 @@ pub fn wave_policy_key() -> [u8; 8] {
 }
 
 fn policy_key(arch: GpuArchitecture, enabled: bool) -> [u8; 8] {
-    [b'R', b'D', b'N', b'A', 2, arch as u8, 64, u8::from(enabled)]
+    [b'R', b'D', b'N', b'A', 3, arch as u8, 64, u8::from(enabled)]
 }
 
 #[cfg(test)]

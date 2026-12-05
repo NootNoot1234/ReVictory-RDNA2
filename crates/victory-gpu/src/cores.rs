@@ -270,7 +270,8 @@ pub(crate) fn settle() {
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
     tracing::info!(
-        fast = fast.len(),
+        preferred = fast.len(),
+        unrestricted = fast.is_empty(),
         of = sets.len(),
         by_cache = fast_by_class(&sets).is_empty() && !fast.is_empty(),
         threads = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len(),
@@ -527,12 +528,19 @@ fn lists_settle() {
             SetThreadPriority(thread as _, i32::from(list_priority()));
         }
     }
-    if other && hard_mask != 0 {
+    if other && own.is_empty() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(
+            process_mask = format_args!("{hard_mask:#x}"),
+            "VICTORY_LIST_OTHER: no distinct complex/preferred subset; unrestricted within process affinity"
+        ));
+    }
+    if other && !own.is_empty() && hard_mask != 0 {
         static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if LOGGED.swap(hard_mask, std::sync::atomic::Ordering::Relaxed) != hard_mask {
             tracing::info!(
                 mask = format_args!("{hard_mask:#x}"),
-                threads = threads.len(),
+                registered_threads = threads.len(),
                 "list translators hard-pinned to the other complex (VICTORY_LIST_OTHER)"
             );
         }
@@ -710,6 +718,17 @@ mod tests {
         assert_eq!((ideal[31], ideal[32]), (31, 0));
         assert_eq!(title_ideal(3, 0), None);
         assert_eq!(title_ideal(1, 0b1010), Some(3));
+    }
+
+    #[test]
+    fn fourteen_physical_cores_without_smt_do_not_invent_a_second_complex() {
+        let sets: Vec<(u32, u8, u8)> = (0..14).map(|n| (n, 0, n as u8)).collect();
+        let l3: Vec<_> = (0..14).map(|n| (n, 32 << 20)).collect();
+        assert!(fast_by_class(&sets).is_empty());
+        assert!(fast_by_cache(&sets, &l3).is_empty());
+        for stage in 0..=3 {
+            assert!(list_sets(&sets, &[], true, stage).is_empty());
+        }
     }
 
     #[test]

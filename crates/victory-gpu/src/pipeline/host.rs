@@ -660,6 +660,10 @@ impl HostPipeline {
             !raw_static_samplers.is_empty(),
             super::samplers::primed_places(&raw_static_samplers).as_deref(),
         );
+        victory_core::last_words::breadcrumb(format_args!(
+            "PSO ROOT REQUEST tid={} params={} samplers={} compute={} shaders={shaders:?}",
+            crate::host::thread_id(), params.len(), samplers.len(), compute.is_some()
+        ));
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1274,14 +1278,19 @@ fn root_signature(
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
     unsafe {
+        let thread = crate::host::thread_id();
+        let hash = blake3::Hash::from(desc_key);
+        victory_core::last_words::breadcrumb(format_args!("ROOT SERIALIZE BEGIN tid={thread} desc={hash} params={} samplers={}", params.len(), samplers.len()));
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
             if let Some(error) = error {
                 tracing::warn!("root signature: {}", blob_text(&error));
             }
+            victory_core::last_words::breadcrumb(format_args!("ROOT SERIALIZE REFUSED tid={thread} desc={hash} error={e}"));
             return Err(e);
         }
+        victory_core::last_words::breadcrumb(format_args!("ROOT SERIALIZE END tid={thread} desc={hash}"));
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
@@ -1295,7 +1304,10 @@ fn root_signature(
         let sig = if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
             existing
         } else {
-            let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            victory_core::last_words::breadcrumb(format_args!("ROOT DRIVER BEGIN tid={thread} desc={hash}"));
+            let result: windows::core::Result<ID3D12RootSignature> = device.CreateRootSignature(0, bytes);
+            victory_core::last_words::breadcrumb(format_args!("ROOT DRIVER END tid={thread} desc={hash} ok={}", result.is_ok()));
+            let created = result?;
             let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
             map.entry(key).or_insert_with(|| created.clone()).clone()
         };

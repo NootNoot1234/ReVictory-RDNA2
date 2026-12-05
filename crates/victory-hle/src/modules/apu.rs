@@ -7,7 +7,7 @@
 //!
 //! Like the console's decoder, which works beside the title's CPU, commands
 //! run on our own decoder threads (`VICTORY_APU_ASYNC`, on unless `0`;
-//! `VICTORY_APU_THREADS`, 4): a title's mixer thread queues a packet and
+//! `VICTORY_APU_THREADS`, auto): a title's mixer thread queues a packet and
 //! comes back for its result, which is "pending" until it is decoded. A
 //! stream's commands always go to the same thread, in order. Measured
 //! 12/03 on GTA6 (xperf, a cutscene): decoding on the title's audio thread
@@ -215,12 +215,12 @@ fn asynchronous() -> bool {
     })
 }
 
-/// `VICTORY_APU_THREADS` (4, 1..=16).
+/// `VICTORY_APU_THREADS` (auto: logical/6, 1..=4; explicit 1..=16).
 fn threads() -> usize {
     std::env::var("VICTORY_APU_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(4, |n| n.clamp(1, 16))
+        .map_or_else(|| victory_core::workers::auto_workers(std::thread::available_parallelism().map_or(4, |n| n.get())).1, |n| n.clamp(1, 16))
 }
 
 /// The decoder threads, made at the first asynchronous connection; a

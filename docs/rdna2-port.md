@@ -1,10 +1,14 @@
 # RDNA 2 port: policy, audit and changelog
 
+> Follow-up: [first-run investigation, exact module changes and retest procedure](rdna2-first-run.md).
+> This document describes the original port; the cache and worker policies below
+> have been updated for the first-run investigation. Hardware stability is unverified.
+
 ## Validation record
 
 Target telemetry supplied for this work: RX 6800 XT `1002:73bf`, `gfx1030`,
 16,338 MiB dedicated VRAM, 15,570 MiB budget, 7,913 MiB reserved; Wave32/64,
-mesh shaders, relaxed RGB9E5 casting. CPU: 14 logical processors, AVX2/BMI2,
+mesh shaders, relaxed RGB9E5 casting. CPU: 14 physical cores without SMT (14 logical processors), one complex, AVX2/BMI2,
 no AVX-512; RAM 32,608 MiB. Agility SDK 621; FidelityFX SDK 2.4.0. This is a
 **target baseline**, not a run of this patch.
 
@@ -66,14 +70,14 @@ NVIDIA Wave32-only split-wave emulation remains confined to `host_max_wave()==32
 RDNA 3 retains half-local relaxation without a VGPR threshold, but not across
 LDS; no VOPD benefit is assumed for RDNA 2.
 
-`TRANSLATOR_VERSION=20`; policy key bytes are `RDNA`, policy version **2**,
-architecture enum, threshold **64**, and relaxation-enabled bit. That key enters
-both offline fingerprints and online packed/disk shader build keys. Existing
-source/environment/FP16/fast-math/denorm/legacy flags still participate. PSO
-entry names additionally hash `ReVictory-RDNA2-pso-v1` and the policy key;
-root signature, code/state and sampler keys are retained. Old library blobs may
-still be opened, but old entry names cannot be loaded. D3D12 continues to reject
-incompatible adapter/driver libraries. Do not rename old packs to bypass this.
+`TRANSLATOR_VERSION=21`; policy bytes are `RDNA`, policy version **3**,
+architecture enum, threshold **64**, relaxation-enabled bit. Shared ABI is
+`ReVictory-RDNA2/cache-v3`. Both online/offline keys include it. Packed files now
+include the policy in the filename and validate an ABI header; host libraries,
+deltas and early/slow lists include adapter identity plus translation hash. No
+legacy library fallback. See the follow-up report for exact names. Existing
+source/environment/FP16/fast-math/denorm/legacy and root/code/state/sampler keys
+are retained. D3D12 still rejects incompatible driver libraries.
 
 `victory-dxil/src/bitcode/opt.rs` and `opt_tests.rs` are **unchanged**: exact
 Sub/Xor identities, shift-mask elimination, negated-select canonicalization,
@@ -119,23 +123,23 @@ console CLWB/CLZERO/MONITORX/MWAITX handling is retained unchanged.
 ## Workers and residency
 
 The shared `victory-core::workers` policy uses **logical** processor count:
-thin `clamp(n/2,1,12)`, wide `clamp(n/4,1,6)`. Fallback when count is unavailable:
-4 processors → 2/1 workers. Runtime defaults, launcher Auto, PowerShell wrapper
+thin `clamp(n/3,1,8)`, wide `clamp(n/6,1,4)`. Fallback when count is unavailable:
+4 processors → 1/1 workers. Runtime defaults, launcher Auto, PowerShell wrapper
 and portable wrapper use the same bounded policy. Explicit Low/Medium/High/Max
 profiles and environment overrides remain available.
 
 `VICTORY_THIN=1` remains the normal non-Safe path. Extra GPU optimization's
 `VICTORY_SUBMIT_PREP=full` remains active at all counts (NVIDIA compatibility
 sets `0`). Its **separate** existing preparation pool now scales as
-`clamp(n/4,1,4)` instead of always starting four workers: 6/8/14/16 logical
-processors get 1/2/3/4 prep workers. `VICTORY_SUBMIT_PREP_THREADS` still overrides
+`clamp(n/6,1,4)` instead of always starting four workers: 6/8/14/16 logical
+processors get 1/1/2/2 prep workers. `VICTORY_SUBMIT_PREP_THREADS` still overrides
 this (1–8). List, helper and prep pools are demand-driven, not a promise of no
 oversubscription with the title's own threads.
 `VICTORY_THIN_SPLIT=0` and `VICTORY_LANE_CORE=0` are explicit launcher/script
 baseline values at **all** counts. The split UI itself still calls splitting
 experimental; a larger CPU alone is not evidence it is production-safe. Core
 isolation uses Windows CPU sets/topology and should be profiled separately;
-14 logical processors are not necessarily 14 physical cores. Opt in via Launch
+The target has 14 physical cores, no SMT and one complex; no second CCD is inferred. Opt in via Launch
 overrides or `play.ps1 -More` and compare one switch at a time.
 
 Preserved PR behavior (verified by source paths and existing regression tests,

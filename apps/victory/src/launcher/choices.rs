@@ -915,13 +915,13 @@ mod tests {
         assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
         assert_eq!(ip["VICTORY_WIDE_THREADS"], max_wide.to_string());
         // Scaling across smaller and larger CPUs for every preset.
-        assert_eq!(threads_for(0, 8), (4, 2));
+        assert_eq!(threads_for(0, 8), (2, 1));
         assert_eq!(threads_for(1, 8), (3, 1));
         assert_eq!(threads_for(4, 8), (8, 4));
-        assert_eq!(threads_for(0, 16), (8, 4));
+        assert_eq!(threads_for(0, 16), (5, 2));
         assert_eq!(threads_for(2, 16), (8, 4));
         assert_eq!(threads_for(4, 16), (16, 8));
-        assert_eq!(threads_for(0, 32), (12, 6));
+        assert_eq!(threads_for(0, 32), (8, 4));
         assert_eq!(threads_for(4, 32), (20, 12));
         // Skip intro sets VICTORY_SKIP_BINK=intro (and stays unset when off).
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));

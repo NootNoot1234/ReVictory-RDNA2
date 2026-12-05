@@ -275,26 +275,18 @@ pub(crate) fn has_loaded_blob() -> bool {
 }
 
 /// Filenames for `(library, next, slow)` in the pipeline cache directory.
-/// When `VICTORY_NVIDIA` is active, keys files by PCI `(vendor, device)` so
-/// switching between AMD and NVIDIA adapters never rejects or overwrites the
-/// other adapter's pipeline library. When `VICTORY_NVIDIA` is off, preserves
-/// the legacy shared filenames unchanged.
+/// PCI `(vendor, device)` identity on both AMD and NVIDIA. `active_names`
+/// additionally isolates the translation ABI, architecture and wave policy.
 fn library_names(nvidia_mode: bool, adapter_ids: Option<(u32, u32)>) -> (String, String, String) {
-    if !nvidia_mode {
-        return (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned());
-    }
-    match adapter_ids {
-        Some((vendor, device)) => (
-            format!("host-pipelines-{vendor:04x}-{device:04x}.bin"),
-            format!("host-pipelines-{vendor:04x}-{device:04x}.next"),
-            format!("slow-pipelines-{vendor:04x}-{device:04x}.txt"),
-        ),
-        None => (
-            "host-pipelines-nvidia.bin".to_owned(),
-            "host-pipelines-nvidia.next".to_owned(),
-            "slow-pipelines-nvidia.txt".to_owned(),
-        ),
-    }
+    let adapter = match adapter_ids {
+        Some((vendor, device)) => format!("{vendor:04x}-{device:04x}"),
+        None => if nvidia_mode { "nvidia" } else { "unknown" }.to_owned(),
+    };
+    let named = |file: &str| {
+        let (stem, extension) = file.rsplit_once('.').expect("constant filename extension");
+        format!("{stem}-{adapter}.{extension}")
+    };
+    (named(LIBRARY_FILE), named(NEXT_FILE), named(SLOW_FILE))
 }
 
 fn current_adapter_ids() -> Option<(u32, u32)> {
@@ -306,7 +298,20 @@ fn current_adapter_ids() -> Option<(u32, u32)> {
 
 fn active_names() -> &'static (String, String, String) {
     static NAMES: OnceLock<(String, String, String)> = OnceLock::new();
-    NAMES.get_or_init(|| library_names(victory_shader::emit::nvidia_mode(), current_adapter_ids()))
+    NAMES.get_or_init(|| {
+        let names = library_names(victory_shader::emit::nvidia_mode(), current_adapter_ids());
+        let key = blake3::Hash::from(crate::shader_cache::translation()).to_hex().to_string();
+        tracing::info!(translation = %key, abi = "RDNA2/cache-v3", "isolated host pipeline library (no legacy fallback)");
+        namespace_names(names, &key)
+    })
+}
+
+fn namespace_names(names: (String, String, String), key: &str) -> (String, String, String) {
+    let with_key = |name: String| {
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, "bin"));
+        format!("{stem}-rdna2-v3-{key}.{ext}")
+    };
+    (with_key(names.0), with_key(names.1), with_key(names.2))
 }
 
 impl Blob {
@@ -456,11 +461,13 @@ fn call(what: &'static str, name: &str) -> Call {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
+    victory_core::last_words::breadcrumb(format_args!("PSO DRIVER BEGIN tid={thread} began_us={since} op={what} name={name} shaders={label}"));
     Call(thread, since)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
+        victory_core::last_words::breadcrumb(format_args!("PSO DRIVER END tid={} began_us={}", self.0, self.1));
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -681,7 +688,9 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
-const EARLY_FILE: &str = "early-pipelines.txt";
+fn active_early_name() -> String {
+    format!("{}-early.txt", active_names().0.trim_end_matches(".bin"))
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -706,7 +715,7 @@ fn library() -> Option<&'static Library> {
             }
             let (file_name, next_name, _) = active_names();
             let (delta_file, delta_next) = delta_names(file_name);
-            let fallback_legacy = victory_shader::emit::nvidia_mode();
+            let fallback_legacy = false;
             let (base_blob, migrated) = DIR
                 .get()
                 .map_or((Blob::None, false), |d| Blob::of_names(d, file_name, next_name, fallback_legacy));
@@ -823,7 +832,7 @@ fn open(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob, migrated: boo
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
     // Never load RDNA 3 fork entries, even if DXIL happens to be identical.
-    h.update(b"ReVictory-RDNA2-pso-v1");
+    h.update(victory_shader::emit::architecture::CACHE_ABI);
     h.update(&victory_shader::emit::wave_policy_key());
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
@@ -848,8 +857,15 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
+        let _call = call("create", name);
         let began = std::time::Instant::now();
         let made = create();
+        if let Err(error) = &made {
+            victory_core::last_words::breadcrumb(format_args!("PSO DRIVER REFUSED tid={} name={name} error={error}", crate::host::thread_id()));
+            if matches!(error.code().0 as u32, 0x887a0005 | 0x887a0006 | 0x887a0007 | 0x887a0020) {
+                crate::host::log_removal_context();
+            }
+        }
         if made.is_ok() {
             note_path(DRIVER_CACHE, FRESH, began.elapsed());
         }
@@ -1000,7 +1016,7 @@ pub(crate) fn save(now: bool) {
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(slow_name), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(active_early_name()), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -1143,7 +1159,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     if used.is_none() {
         let listed = DIR
             .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
+            .and_then(|d| std::fs::read_to_string(d.join(active_early_name())).ok())
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
@@ -1180,6 +1196,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn isolated_blobs_never_fall_back_to_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old RDNA3 library").unwrap();
+        let names = library_names(false, Some((0x1002, 0x73bf)));
+        let a = namespace_names(names.clone(), "policy-a");
+        let b = namespace_names(names, "policy-b");
+        assert_ne!(a, b);
+        assert!(a.0.contains("1002-73bf-rdna2-v3-policy-a"));
+        let (blob, migrated) = Blob::of_names(dir.path(), &a.0, &a.1, false);
+        assert!(matches!(blob, Blob::None));
+        assert!(!migrated);
+        let (delta, _) = delta_names(&a.0);
+        assert!(delta.contains("rdna2-v3-policy-a"));
+    }
+
+    #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
         let a = name("graphics", b"root", &[b"vs", b"ps"], "state");
         assert_eq!(a, name("graphics", b"root", &[b"vs", b"ps"], "state"));
@@ -1192,14 +1224,14 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_pipeline_library_names_are_adapter_keyed_and_amd_keeps_legacy() {
+    fn pipeline_library_names_are_adapter_keyed_for_both_vendors() {
         assert_eq!(
             library_names(false, Some((0x1002, 0x7550))),
-            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned())
+            ("host-pipelines-1002-7550.bin".to_owned(), "host-pipelines-1002-7550.next".to_owned(), "slow-pipelines-1002-7550.txt".to_owned())
         );
         assert_eq!(
             library_names(false, Some((0x10de, 0x2783))),
-            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned())
+            ("host-pipelines-10de-2783.bin".to_owned(), "host-pipelines-10de-2783.next".to_owned(), "slow-pipelines-10de-2783.txt".to_owned())
         );
         assert_eq!(
             library_names(true, Some((0x10de, 0x2783))),

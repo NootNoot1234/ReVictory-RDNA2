@@ -54,6 +54,7 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let mut key = blake3::Hasher::new();
+        key.update(&crate::shader_cache::translation());
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
@@ -99,7 +100,12 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
+                let thread = crate::host::thread_id();
+                // Direct WriteFile, not a buffered tracing formatter: the last
+                // complete BEGIN identifies each worker even if the driver aborts.
+                victory_core::last_words::breadcrumb(format_args!("PSO BEGIN tid={thread} key={} shaders={:?}", self.key, self.shaders));
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                victory_core::last_words::breadcrumb(format_args!("PSO END tid={thread} key={} ok={} ms={}", self.key, made.is_some(), began.elapsed().as_millis()));
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
@@ -214,6 +220,7 @@ fn guard_start() {
     use windows_sys::Win32::System::Threading::CreateEventW;
     static ONCE: std::sync::Once = std::sync::Once::new();
     if !guard_on() {
+        tracing::warn!(enabled = false, "pipeline compiler guard explicitly disabled (VICTORY_COMPILER_GUARD=0)");
         return;
     }
     ONCE.call_once(|| {
@@ -230,10 +237,12 @@ fn guard_start() {
             return;
         }
         // SAFETY: a handler that lives as long as the process.
-        unsafe {
-            AddVectoredExceptionHandler(1, Some(compiler_crashed));
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(compiler_crashed)) };
+        if handler.is_null() {
+            tracing::error!(enabled = false, "could not install pipeline compiler VEH guard");
+            return;
         }
-        tracing::info!("the driver's compiler crashing on a worker is caught (VICTORY_COMPILER_GUARD=0: not)");
+        tracing::info!(enabled = true, "pipeline compiler guard installed: worker low-address AV only; not process isolation (VICTORY_COMPILER_GUARD=0 disables)");
     });
 }
 
@@ -298,6 +307,10 @@ fn lost(slot: usize) {
     let Some((p, screens_only)) = job else {
         return;
     };
+    victory_core::last_words::note(format_args!(
+        "PSO COMPILER AV slot={slot} key={} rip={:#x} address={:#x} shaders={:?}",
+        p.key, FAULT_RIP[slot].load(Ordering::Relaxed), FAULT_ADDR[slot].load(Ordering::Relaxed), p.shaders
+    ));
     tracing::error!(
         key = p.key,
         shaders = ?p.shaders,
@@ -684,7 +697,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// Workers that make passes over the screen alone, besides the others.
+/// Maximum workers reserved for screen passes within the total budget.
 const SCREEN_WORKERS: usize = 2;
 
 /// Effective concurrency limit for `slow` early pipelines. On NVIDIA
@@ -713,13 +726,17 @@ fn next(screens_only: bool) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
+/// 64), else one quarter of the logical processors, 1 to 6. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => (processors * 2 / 3).clamp(2, 16),
+        None => victory_core::workers::auto_pipeline_workers(processors),
     }
+}
+
+fn screen_worker_count(total: usize, prioritize: bool) -> usize {
+    if prioritize { SCREEN_WORKERS.min(total / 3) } else { 0 }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -733,11 +750,13 @@ fn workers() -> bool {
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
-        tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        // Screen-priority workers are part of the budget, not extra CPUs.
+        let screens = screen_worker_count(workers, screens_first());
+        let general = workers - screens;
+        tracing::info!(total = workers, general, screen_priority = screens, "pipeline workers (shared CPU budget)");
         guard_start();
-        for i in 0..workers + screens {
-            if spawn_worker(i >= workers) {
+        for i in 0..workers {
+            if spawn_worker(i >= general) {
                 running = true;
             }
         }
@@ -749,6 +768,10 @@ fn workers() -> bool {
 /// others.
 fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    if slot >= MAX_SLOTS {
+        tracing::error!(slot, "compiler guard lifetime worker limit reached; refusing an untracked replacement");
+        return false;
+    }
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
         .spawn(move || {
@@ -816,11 +839,24 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
+        assert_eq!(worker_count(None, 1), 1);
+        assert_eq!(worker_count(None, 14), 3);
+        assert_eq!(worker_count(None, 24), 6);
+        assert_eq!(worker_count(None, 64), 6);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
+    }
+
+    #[test]
+    fn screen_priority_never_adds_workers_or_starves_general_jobs() {
+        for total in 1..=64 {
+            let screens = screen_worker_count(total, true);
+            assert!(screens <= SCREEN_WORKERS);
+            assert!(total - screens >= 1);
+            assert_eq!(screen_worker_count(total, false), 0);
+        }
+        assert_eq!(screen_worker_count(1, true), 0);
+        assert_eq!(screen_worker_count(3, true), 1);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

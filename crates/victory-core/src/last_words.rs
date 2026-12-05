@@ -35,6 +35,17 @@ pub fn note(args: std::fmt::Arguments<'_>) {
     eprintln!("{args}");
 }
 
+/// Complete compilation breadcrumb written directly to preopened append
+/// handles, without tracing's formatter/locks and without stderr duplication.
+/// WriteFile completes before returning (no userspace buffer). For disk-media
+/// durability too, set VICTORY_COMPILE_SYNC=1; that can slow cold compilation.
+pub fn breadcrumb(args: std::fmt::Arguments<'_>) {
+    #[cfg(windows)]
+    imp::record(args, "INFO", false);
+    #[cfg(not(windows))]
+    eprintln!("{args}");
+}
+
 /// Opens the files [`note`] writes to (`VICTORY_LOG_FILE` and `crash_log`),
 /// commits the reserve [`out_of_memory`] gives back, and installs the
 /// exception and console handlers. Call once, early.
@@ -95,11 +106,11 @@ mod imp {
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
     use windows_sys::Win32::Foundation::{
-        EXCEPTION_STACK_OVERFLOW, HANDLE, INVALID_HANDLE_VALUE, STATUS_NO_MEMORY,
+        EXCEPTION_STACK_OVERFLOW, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_NO_MEMORY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_ALWAYS, WriteFile,
+        FILE_SHARE_WRITE, OPEN_ALWAYS, WriteFile, FlushFileBuffers,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, SetConsoleCtrlHandler,
@@ -123,6 +134,10 @@ mod imp {
 
     /// The log file and the crash log, opened for appending (0: none).
     static FILES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    /// Flush-only handles need GENERIC_WRITE per FlushFileBuffers' contract.
+    /// Never write through them: append-only handles keep concurrent writes
+    /// from replacing each other's bytes at independent file offsets.
+    static SYNC_FILES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
     /// The committed reserve given back at the first failure (0: none).
     static RESERVE: AtomicUsize = AtomicUsize::new(0);
     /// Its bytes (`VICTORY_RESERVE_MB`, 64 by default; 0: none).
@@ -132,13 +147,13 @@ mod imp {
     /// Exceptions written down by the vectored handler.
     static EXCEPTIONS: AtomicU32 = AtomicU32::new(0);
 
-    fn open_append(path: &Path) -> usize {
+    fn open_file(path: &Path, access: u32) -> usize {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: a terminated path; plain flags.
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                FILE_APPEND_DATA,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_ALWAYS,
@@ -154,11 +169,14 @@ mod imp {
     }
 
     pub(super) fn init(crash_log: Option<&Path>) {
+        let sync = std::env::var_os("VICTORY_COMPILE_SYNC").is_some_and(|v| v == "1");
         if let Some(log) = std::env::var_os("VICTORY_LOG_FILE").filter(|v| !v.is_empty()) {
-            FILES[0].store(open_append(Path::new(&log)), Relaxed);
+            FILES[0].store(open_file(Path::new(&log), FILE_APPEND_DATA), Relaxed);
+            if sync { SYNC_FILES[0].store(open_file(Path::new(&log), GENERIC_WRITE), Relaxed); }
         }
         if let Some(crash) = crash_log {
-            FILES[1].store(open_append(crash), Relaxed);
+            FILES[1].store(open_file(crash, FILE_APPEND_DATA), Relaxed);
+            if sync { SYNC_FILES[1].store(open_file(crash, GENERIC_WRITE), Relaxed); }
         }
         let mb = std::env::var("VICTORY_RESERVE_MB")
             .ok()
@@ -206,6 +224,10 @@ mod imp {
     }
 
     pub(super) fn note(args: std::fmt::Arguments<'_>) {
+        record(args, "ERROR", true);
+    }
+
+    pub(super) fn record(args: std::fmt::Arguments<'_>, level: &str, stderr: bool) {
         let mut line = Line::new();
         // SAFETY: plain data, filled in next.
         let mut t = unsafe { std::mem::zeroed() };
@@ -213,17 +235,27 @@ mod imp {
         unsafe { GetSystemTime(&mut t) };
         let _ = write!(
             line,
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}000Z ERROR victory_core::last_words: ",
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}000Z {level} victory_core::last_words: ",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
         );
         let _ = line.write_fmt(args);
+        // Even a truncated shader list must end in a newline, so a crash's
+        // next record never splices into this one.
+        line.len = line.len.min(line.bytes.len() - 1);
         let _ = line.write_str("\n");
-        for file in &FILES {
+        for (file, sync) in FILES.iter().zip(SYNC_FILES.iter()) {
             write_all(file.load(Relaxed), line.as_bytes());
+            let flush = sync.load(Relaxed);
+            if flush != 0 {
+                // SAFETY: a GENERIC_WRITE flush-only handle, kept open.
+                unsafe { FlushFileBuffers(flush as HANDLE) };
+            }
         }
-        // SAFETY: the process's stderr, if any.
-        let err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-        write_all(err as usize, line.as_bytes());
+        if stderr {
+            // SAFETY: the process's stderr, if any.
+            let err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+            write_all(err as usize, line.as_bytes());
+        }
     }
 
     /// The PC's commit (in use, limit) and ours (private bytes), in MB.

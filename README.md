@@ -33,8 +33,8 @@ editing environment. Historical RDNA 3 benchmarks are **not** RX 6000 results.
 
 Target baseline: RX 6800 XT (`1002:73bf`, `gfx1030`), 16,338 MiB dedicated VRAM,
 15,570 MiB current budget, 7,913 MiB reservation, Wave32/64, mesh shaders and
-relaxed `R32_UINT` → `R9G9B9E5_SHAREDEXP` format casting. CPU: 14 logical
-processors, AVX2/BMI2, no AVX-512; system RAM 32,608 MiB. These are observations,
+relaxed `R32_UINT` → `R9G9B9E5_SHAREDEXP` format casting. CPU: 14 physical cores, no SMT (14 logical processors), single complex;
+AVX2/BMI2, no AVX-512; system RAM 32,608 MiB. These are observations,
 **not fixed allocation sizes**. The ~51,973-entry / ~1.6 GB shader pack is not
 shipped here and must be regenerated under this build's translation key.
 
@@ -121,25 +121,32 @@ reads bridge the 4 MiB boundary, default reach 1024 KiB) remain active.
   needs AVX512F only; no unneeded BW/VL requirement is invented. BCPack's separate
   BMI2 path retains its own runtime guard. No global native/AVX-512 build flags.
 
+### First-run crash diagnostics
+
+The follow-up isolates packed shaders and pipeline blobs by cache ABI / architecture /
+wave policy, and records per-thread PSO/root-signature BEGIN/END breadcrumbs directly
+in the run/crash logs. It is not a verified RX 6800 XT crash fix yet. See the
+[module-by-module report and retest procedure](docs/rdna2-first-run.md).
+
 ### Worker threads = Auto
 
-Auto uses logical processors: list workers `clamp(n/2, 1, 12)`, helpers
-`clamp(n/4, 1, 6)` (integer division). This leaves headroom for title jobs,
+Auto uses logical processors: list workers `clamp(n/3, 1, 8)`, helpers
+`clamp(n/6, 1, 4)` (integer division). This leaves headroom for title jobs,
 audio, the driver, and submission preparation; it does not equate SMT threads
 with physical cores.
 
 | Logical CPUs | List / helper workers |
 |---|---|
-| 6 | 3 / 1 |
-| 8 | 4 / 2 |
-| 12 | 6 / 3 |
-| 14 | 7 / 3 |
-| 16 | 8 / 4 |
-| 24+ | 12 / 6 |
+| 6 | 2 / 1 |
+| 8 | 2 / 1 |
+| 12 | 4 / 2 |
+| 14 | 4 / 2 |
+| 16 | 5 / 2 |
+| 24+ | 8 / 4 |
 
 `VICTORY_THIN=1` is the normal fast path. Extra GPU optimizations retain
 `VICTORY_SUBMIT_PREP=full` (NVIDIA compatibility overrides it to `0`). Its separate
-prep pool defaults to `clamp(n/4,1,4)` (3 workers on 14 logical CPUs);
+prep pool defaults to `clamp(n/6,1,4)` (2 workers on 14 logical CPUs);
 `VICTORY_SUBMIT_PREP_THREADS` overrides that count.
 `VICTORY_THIN_SPLIT=0` and `VICTORY_LANE_CORE=0` stay conservative defaults
 **at every core count**: splitting is still experimental, and lane-core isolation
@@ -191,7 +198,7 @@ review is not a substitute. See the engineering notes for the validation record.
 
 ## Troubleshooting
 
-- **Slow first start / missing warm cache:** shader version 20 and architecture/
+- **Slow first start / missing warm cache:** shader version 21 and architecture/
   policy cache keys intentionally invalidate RDNA 3 translations. Warm with the
   same adapter and launch settings used to play. Do not rename old cache packs
   to the new key. Persistent pipeline entries are policy-versioned as well.

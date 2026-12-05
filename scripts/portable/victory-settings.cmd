@@ -61,7 +61,7 @@ rem software page table, "victory-play.cmd softpages", which sets them.)
 set "VICTORY_INDIRECT_BATCH_WIDE="
 set "VICTORY_CLAMP_SCAN="
 set "VICTORY_JOIN_SEND="
-rem Device-removed data kept to the faulting address (diagnostics builds).
+rem Device-removed data kept to the faulting address (release and diagnostics).
 set VICTORY_D3D12_DRED=faults
 
 rem -Stream.
