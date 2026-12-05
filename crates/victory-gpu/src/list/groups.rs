@@ -1375,21 +1375,32 @@ mod gpu {
 
     #[test]
     fn a_planned_global_barrier_orders_compute_passes() {
+        let phase = |stage: &str| {
+            if std::env::var_os("CI").is_some() {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "::notice title=Barrier test phase::{stage}");
+            }
+        };
+        phase("before FXC compile");
         let Ok(code) = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")) else {
             return;
         };
+        phase("after FXC compile");
         // SAFETY: objects of our own device, used on this thread; each list
         // is waited for before anything is read or released.
         unsafe {
+            phase("before device creation");
             let mut device: Option<ID3D12Device> = None;
             if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 return;
             }
             let Some(device) = device else { return };
+            phase("after device creation");
             let software = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                 .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
                 .and_then(|a| a.GetDesc1())
                 .map_or(true, |d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+            phase(if software { "software adapter" } else { "physical adapter" });
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
             let enhanced = device
                 .CheckFeatureSupport(
@@ -1399,6 +1410,7 @@ mod gpu {
                 )
                 .is_ok()
                 && o.EnhancedBarriersSupported.as_bool();
+            phase("after enhanced barrier capability query");
             if software || !enhanced {
                 return;
             }
@@ -1500,7 +1512,9 @@ mod gpu {
                 queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 queue.Signal(&fence, round).unwrap();
                 fence.SetEventOnCompletion(round, event).unwrap();
+                phase("before fence wait");
                 WaitForSingleObject(event, INFINITE);
+                phase("after fence wait");
                 assert!(device.GetDeviceRemovedReason().is_ok(), "the device lives");
                 let values: Vec<u32> = read(&back, bytes as usize)
                     .chunks_exact(4)
