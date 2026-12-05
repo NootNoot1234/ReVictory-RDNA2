@@ -13,6 +13,7 @@ victory-pe.workspace = true
 victory-loader.workspace = true
 victory-recomp.workspace = true
 victory-hle.workspace = true
+victory-gpu.workspace = true
 victory-replay = { workspace = true, optional = true }
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
