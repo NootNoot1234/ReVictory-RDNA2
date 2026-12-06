@@ -899,6 +899,15 @@ fn drained() {
     super::library::save(false);
 }
 
+/// A best-effort snapshot: never wait on the compiler guard's lock. The
+/// outstanding count includes active builds; active is unknown with guard off.
+pub(super) fn perf_snapshot() -> (u64, Option<usize>) {
+    let active = if guard_on() {
+        ACTIVE_JOBS.try_lock().ok().map(|jobs| jobs.iter().filter(|j| j.is_some()).count())
+    } else { None };
+    (waiting(), active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,13 +1080,4 @@ mod tests {
             vec!["02384a60fda6f2d0".to_owned(), "731a39171b568298".to_owned()]
         );
     }
-}
-
-/// A best-effort snapshot: never wait on the compiler guard's lock. The
-/// outstanding count includes active builds; active is unknown with guard off.
-pub(super) fn perf_snapshot() -> (u64, Option<usize>) {
-    let active = if guard_on() {
-        ACTIVE_JOBS.try_lock().ok().map(|jobs| jobs.iter().filter(|j| j.is_some()).count())
-    } else { None };
-    (waiting(), active)
 }

@@ -4,13 +4,16 @@
 
 Cel: RX 6800 XT / gfx1030, FPS bazowy i pacing, bez ponownego otwierania
 problemów synchronizacji dla domniemanej oszczędności flushów. Brak pomiaru
-zysku FPS na sprzęcie w tym środowisku. To **nowy, jeszcze niewalidowany
-buildem zestaw zmian**; wcześniejszy zielony CI PR #7 go nie obejmuje.
+zysku FPS na sprzęcie w tym środowisku. Zmiany są zatwierdzone i wypchnięte
+w [PR #8](https://github.com/NootNoot1234/ReVictory-RDNA2/pull/8); Windows CI
+waliduje ten zestaw niezależnie od wcześniejszego zielonego PR #7.
 
-Checkout wejściowy zawierał wiele wcześniejszych niezacommitowanych zmian.
-Nie wykonano resetu, usuwania ich ani commitu całego tego zestawu. Osobny
-`rdna2-performance.patch` pokazuje tylko różnicę względem stanu wejściowego
-tej pracy; poprawki są już zastosowane w plikach roboczych.
+Wcześniejsze zmiany checkoutu są już na `main` przez PR #7; nie zostały
+usunięte. PR #8 jest oparty na aktualnym `main`. Dołączony
+`rdna2-performance.patch` przedstawia sam zestaw performance względem stanu
+wejściowego tej pracy; poprawki są już zastosowane. Dodatkowo PR dopuszcza
+tekstowy format `.patch` w istniejących kontrolach rozmiaru/zawartości
+repozytorium i zachowuje poprawne puste linie kontekstu unified diff.
 
 ## 1. Mapa kodu
 
@@ -212,7 +215,10 @@ W tym środowisku: parser składni 21 nowych/zmienionych plików Rust,
 oraz porównanie odtworzonych plików bajt w bajt. Próba `cargo check --workspace
 --locked` kończy się kodem 127 (`cargo: command not found`); brak lokalnych
 `cargo`, `rustc`, `pwsh`, Windows/D3D12 oraz RX 6800 XT. **Testów Rust,
-Clippy i GPU nie uruchomiono. Nie ma deklaracji nowego zielonego CI.**
+Clippy i GPU nie uruchomiono lokalnie.** Windows CI uruchomiono w PR #8.
+Pierwszy run `47621479641` zgłosił dwa `items_after_test_module`; funkcje
+`perf_snapshot` przeniesiono przed moduły testów, bez osłabienia lintów.
+Końcowy status jest publikowany w PR; nie utożsamiać go z walidacją sprzętową.
 
 Na Windows przed pomiarami:
 

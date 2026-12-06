@@ -961,6 +961,13 @@ pub fn save_pipeline_cache() {
     crate::shader_cache::flush();
 }
 
+#[cfg(windows)]
+pub(crate) fn perf_snapshot() -> (u64, u64, u64, Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (outstanding, active) = make::perf_snapshot();
+    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed), outstanding, active)
+}
+
 #[cfg(test)]
 mod tests {
     /// The console's own subobjects (type then 4-byte aligned data, padded
@@ -1089,11 +1096,4 @@ mod tests {
             );
         }
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn perf_snapshot() -> (u64, u64, u64, Option<usize>) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (outstanding, active) = make::perf_snapshot();
-    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed), outstanding, active)
 }
