@@ -3414,7 +3414,7 @@ fn scalar_cases() -> Vec<Case> {
 /// Labels start with the ISA operation and encoding. `Case::lanes` alone
 /// is not a hardware requirement: scalar cases also set it to disable
 /// masked runs. Keep the expected bits unchanged on physical GPUs.
-fn warp_hardware_only(case: &Case) -> Option<&'static str> {
+fn warp_hardware_only(case: &Case, rdna: u32) -> Option<&'static str> {
     let op = case.label.split_whitespace().next().unwrap_or("");
     let dpp = case.label.split_whitespace().nth(1).is_some_and(|mode| matches!(mode, "dpp" | "dpp8"));
     if dpp || matches!(op, "ds_swizzle_b32" | "v_readlane_b32" | "v_writelane_b32") {
@@ -3425,6 +3425,11 @@ fn warp_hardware_only(case: &Case) -> Option<&'static str> {
         | "v_cndmask_b32"
     ) {
         Some("RDNA2 signed-zero/NaN/source-modifier bit semantics differ on WARP")
+    } else if matches!(op, "v_min3_f16" | "v_max3_f16") && rdna & super::rdna::MAX_MIN != 0 {
+        // The RDNA fast path deliberately omits signed-zero fixups. WARP
+        // does not implement that silicon guarantee. Still execute rdna=0
+        // with exact expected bits; only the RDNA-specific shortcut is gated.
+        Some("WARP FMin/FMax does not guarantee RDNA signed-zero ordering")
     } else {
         None
     }
@@ -3442,17 +3447,28 @@ fn warp_gating_is_limited_to_known_hardware_cases() {
     ] {
         let affected: Vec<_> = all.iter().filter(|c| c.label.split_whitespace().next() == Some(op)).collect();
         assert!(!affected.is_empty(), "missing hardware case {op}");
-        assert!(affected.iter().all(|c| warp_hardware_only(c).is_some()), "{op}");
+        assert!(affected.iter().all(|c| warp_hardware_only(c, super::rdna::ALL).is_some()), "{op}");
     }
     let lane_cases: Vec<_> = all.iter().filter(|c| c.label.split_whitespace().nth(1)
         .is_some_and(|mode| matches!(mode, "dpp" | "dpp8"))).collect();
     assert!(!lane_cases.is_empty());
-    assert!(lane_cases.iter().all(|c| warp_hardware_only(c).is_some()));
+    assert!(lane_cases.iter().all(|c| warp_hardware_only(c, super::rdna::ALL).is_some()));
+    // WARP must still execute the portable signed-zero correction for f16
+    // min3/max3. Only the emulated RDNA MAX_MIN shortcut needs real hardware.
+    for op in ["v_min3_f16", "v_max3_f16"] {
+        let affected: Vec<_> = all.iter().filter(|c| c.label.split_whitespace().next() == Some(op)).collect();
+        assert!(!affected.is_empty(), "missing case {op}");
+        for case in affected {
+            assert!(warp_hardware_only(case, 0).is_none());
+            assert!(warp_hardware_only(case, super::rdna::ALL & !super::rdna::MAX_MIN).is_none());
+            assert!(warp_hardware_only(case, super::rdna::MAX_MIN).is_some());
+        }
+    }
     // Do not turn this into a blanket software-adapter skip: scalar, integer,
     // ordinary float arithmetic and float comparisons still run on WARP.
-    for op in ["v_add_nc_u32", "v_add_f32", "v_mul_f32", "v_cmp_eq_f32", "s_add_u32"] {
+    for op in ["v_add_nc_u32", "v_add_f32", "v_mul_f32", "v_cmp_eq_f32", "s_add_u32", "v_min3_u32", "v_max3_i32"] {
         assert!(all.iter().any(|c| c.label.split_whitespace().next() == Some(op)
-            && warp_hardware_only(c).is_none()), "no portable case left for {op}");
+            && warp_hardware_only(c, 0).is_none()), "no portable case left for {op}");
     }
 }
 
@@ -3539,7 +3555,7 @@ fn run(cases: Vec<Case>) -> Vec<String> {
                 }
             };
             lowered += 1;
-            if software && let Some(reason) = warp_hardware_only(case) {
+            if software && let Some(reason) = warp_hardware_only(case, rdna) {
                 // Translation failures above remain real failures on WARP;
                 // only known unsupported execution/bit-exact checks are gated.
                 hardware_only += 1;

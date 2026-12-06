@@ -101,9 +101,15 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
-    let ids = other_threads();
+    dump_thread_stacks(&other_threads());
+}
+
+/// The same complete dump path for a selected set of threads. Keeping this
+/// separate lets tests inspect only the parked worker they own, not suspend
+/// unrelated fixtures while those may hold native loader/unwind locks.
+fn dump_thread_stacks(ids: &[u32]) {
     eprintln!("VIctory: stacks of {} threads", ids.len());
-    for id in ids {
+    for &id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
             OpenThread(
@@ -238,7 +244,10 @@ mod tests {
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.
         unsafe { CloseHandle(thread) };
-        dump_stacks();
+        // Exercise enumeration and the full formatting/unwind path without
+        // suspending unrelated test workers in the middle of LoadLibrary.
+        assert!(other_threads().contains(&id));
+        dump_thread_stacks(&[id]);
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
     }

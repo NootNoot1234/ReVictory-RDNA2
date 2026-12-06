@@ -251,6 +251,30 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_assigns_static_tls_to_a_prepared_dll() {
+        // Loading this copy adds static TLS to every live process thread.
+        // Keep that process-wide loader operation separate from unrelated
+        // fixtures creating/suspending workers or executing generated code.
+        const CHILD: &str = "VICTORY_PREPARED_TLS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prepare::tests::windows_assigns_static_tls_to_a_prepared_dll",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "prepared DLL TLS child failed: {}\n{stdout}\n{stderr}",
+                out.status
+            );
+            return;
+        }
         // Model a title DLL using our own linked image. Loading a DLL leaves
         // its assigned index intact; the executable-specific redirect resets it.
         let mut original = std::fs::read(std::env::current_exe().unwrap()).unwrap();

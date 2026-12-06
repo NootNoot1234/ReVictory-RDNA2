@@ -26,9 +26,9 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
       - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('clippy', '--workspace', '--all-targets', '--all-features', '--locked', '--', '-D', 'warnings')
 
   test-default:
     name: Default tests
@@ -38,8 +38,16 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Shader cache regressions (including external append visibility)
+        run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '-p', 'victory-gpu', 'shader_cache::tests::', '--locked')
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      - run: cargo test --workspace --locked
+      - name: Full default workspace suite
+        # Fail a stalled test step early enough to publish retained output.
+        timeout-minutes: 15
+        run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '--workspace', '--locked')
+      - name: Default suite failure diagnostics
+        if: failure()
+        run: .\.github\scripts\cargo-ci.ps1 -Report
 
   test-diagnostics:
     name: Diagnostics tests
@@ -49,7 +57,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features --locked -- --test-threads=1
+      - run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '--workspace', '--all-features', '--locked', '--', '--test-threads=1')
 
   rdna2-build:
     name: RDNA 2 portable build and settings
@@ -62,8 +70,8 @@ jobs:
       - name: Settings apply, auto-detection, idempotence and undo
         shell: powershell
         run: .\tests\rx6000-settings.ps1
-      - run: cargo check --workspace --locked
-      - run: cargo build --locked --release -p victory
+      - run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('check', '--workspace', '--locked')
+      - run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('build', '--locked', '--release', '-p', 'victory')
 
   check:
     needs: [clippy, test-default, test-diagnostics, rdna2-build]

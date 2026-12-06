@@ -161,8 +161,8 @@ struct ShaderPack {
     #[cfg(windows)]
     mapped: Option<MappedRead>,
     reader: Mutex<File>,
-    // FlushFileBuffers requires write access beyond an append-only handle.
-    // Never write through this handle: independent offsets would overwrite.
+    // Separate flush-only handle. All writes/seeks/truncations use the
+    // serialized writer handle; never write through this independent offset.
     sync: File,
     writer: Mutex<(File, u64)>,
     index: RwLock<HashMap<[u8; 32], (u64, u32)>>,
@@ -173,12 +173,28 @@ struct ShaderPack {
 struct PackLock<'a>(&'a mut File);
 impl<'a> PackLock<'a> {
     fn new(file: &'a mut File) -> std::io::Result<Self> {
-        file.lock()?;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: an open synchronous handle; the stack OVERLAPPED stays live
+        // until LockFileEx returns. Lock beyond EOF too, serializing appends.
+        let locked = unsafe {
+            LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK, 0, u32::MAX, u32::MAX, &mut overlapped)
+        };
+        if locked == 0 { return Err(std::io::Error::last_os_error()); }
         Ok(Self(file))
     }
 }
 impl Drop for PackLock<'_> {
-    fn drop(&mut self) { let _ = self.0.unlock(); }
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: the same live handle and full range locked in new().
+        unsafe { UnlockFileEx(self.0.as_raw_handle(), 0, u32::MAX, u32::MAX, &mut overlapped) };
+    }
 }
 
 /// Scan record boundaries, never interpreting an incomplete final record.
@@ -211,6 +227,9 @@ fn append_pack_record(file: &mut File, known_end: u64, record: &[u8])
     // The EOF query, repair and append must share this same OS lock.
     let (other, start) = scan_pack_tail(locked.0, known_end, end)?;
     if start != end { locked.0.set_len(start)?; }
+    // The writer has GENERIC_WRITE so it can repair tails on Windows; unlike
+    // FILE_APPEND_DATA it must explicitly seek to the validated append point.
+    locked.0.seek(SeekFrom::Start(start))?;
     locked.0.write_all(record)?;
     Ok((other, start, start + record.len() as u64))
 }
@@ -220,7 +239,9 @@ impl ShaderPack {
         let path = dir.join(pack_file(victory_shader::emit::wave_policy_key()));
         // Separate ABI filename + validated header: never scan/promote an old
         // RDNA 3 pack. Per-record build keys still include actual architecture.
-        let mut writer_file = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+        // FILE_APPEND_DATA alone cannot SetEndOfFile on Windows. Use a
+        // read/write handle and seek under PackLock for every append instead.
+        let mut writer_file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
         let locked = PackLock::new(&mut writer_file)?;
         let sync = OpenOptions::new().write(true).open(&path)?;
         if locked.0.metadata()?.len() == 0 {
@@ -308,10 +329,33 @@ impl ShaderPack {
         *h.finalize().as_bytes()
     }
 
+    /// Import another process's completed appends without writing a record of
+    /// our own. A startup-only reader must see an offline warmer's new entries
+    /// before deciding to translate them again. Incomplete tails are left for
+    /// the writer/startup repair path; lookups never truncate the shared file.
+    fn refresh_index(&self) -> std::io::Result<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let known_end = writer.1;
+        let (entries, end) = {
+            let locked = PackLock::new(&mut writer.0)?;
+            let file_end = locked.0.metadata()?.len();
+            scan_pack_tail(locked.0, known_end, file_end)?
+        };
+        self.index.write().unwrap_or_else(|e| e.into_inner()).extend(entries);
+        writer.1 = end;
+        Ok(())
+    }
+
     fn get_decoded(&self, key: &[u8; 32]) -> Option<(HostShader, Vec<u8>)> {
-        let (off, len) = {
-            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
-            *idx.get(key)?
+        let entry = self.index.read().unwrap_or_else(|e| e.into_inner()).get(key).copied();
+        let (off, len) = match entry {
+            Some(entry) => entry,
+            None => {
+                // Release the index read lock before taking the writer mutex:
+                // put() and refresh_index() acquire writer -> index in order.
+                self.refresh_index().ok()?;
+                *self.index.read().unwrap_or_else(|e| e.into_inner()).get(key)?
+            }
         };
         #[cfg(windows)]
         if let Some(ref m) = self.mapped {
@@ -1310,6 +1354,62 @@ mod tests {
         drop((first, second));
         let reopened = ShaderPack::open(dir.path()).unwrap();
         for key in 0u8..64 { assert!(reopened.get_decoded(&[key; 32]).is_some(), "{key}"); }
+    }
+
+    #[test]
+    fn external_pack_append_is_a_hit_without_a_local_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let reader = ShaderPack::open(dir.path()).unwrap();
+        let writer = ShaderPack::open(dir.path()).unwrap();
+        let build = [98; 32];
+        let container = b"external warmer completed this shader";
+        let key = ShaderPack::key_for(&build, container);
+        assert!(writer.put(key, &encode(&shader(), "test-build")));
+        assert!(!reader.index.read().unwrap().contains_key(&key));
+        let path = dir.path().join(pack_file(victory_shader::emit::wave_policy_key()));
+        let before = std::fs::metadata(&path).unwrap().len();
+        let found = cached_with_pack(&cache, Some(&reader), &build, "test-build", container,
+            |_: &[u8]| panic!("external pack hit must not translate again"), false).unwrap();
+        assert_eq!(found, shader());
+        assert_eq!(reader.writer.lock().unwrap().1, before);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), before);
+    }
+
+    #[test]
+    fn lookup_imports_complete_records_but_does_not_truncate_a_partial_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = ShaderPack::open(dir.path()).unwrap();
+        let path = dir.path().join(pack_file(victory_shader::emit::wave_policy_key()));
+        let mut writer = OpenOptions::new().read(true).append(true).open(&path).unwrap();
+        let encoded = encode(&shader(), "test-build");
+        let mut complete = vec![41; 32];
+        complete.extend(u32::try_from(encoded.len()).unwrap().to_le_bytes());
+        complete.extend(&encoded);
+        {
+            let locked = PackLock::new(&mut writer).unwrap();
+            locked.0.write_all(&complete).unwrap();
+        }
+        let valid_end = PACK_HEADER.len() + complete.len();
+        let mut record = vec![42; 32];
+        record.extend(u32::try_from(encoded.len()).unwrap().to_le_bytes());
+        record.extend(&encoded);
+        for cut in [17, 37] { // a partial header, then a partial payload
+            let written = usize::try_from(writer.metadata().unwrap().len()).unwrap() - valid_end;
+            {
+                let locked = PackLock::new(&mut writer).unwrap();
+                locked.0.write_all(&record[written..cut]).unwrap();
+            }
+            assert!(reader.get_decoded(&[42; 32]).is_none());
+            assert_eq!(reader.get_decoded(&[41; 32]), Some((shader(), b"test-build".to_vec())));
+            assert_eq!(reader.writer.lock().unwrap().1, valid_end as u64);
+            assert_eq!(writer.metadata().unwrap().len(), (valid_end + cut) as u64);
+        }
+        {
+            let locked = PackLock::new(&mut writer).unwrap();
+            locked.0.write_all(&record[37..]).unwrap();
+        }
+        assert_eq!(reader.get_decoded(&[42; 32]), Some((shader(), b"test-build".to_vec())));
     }
 
     #[test]

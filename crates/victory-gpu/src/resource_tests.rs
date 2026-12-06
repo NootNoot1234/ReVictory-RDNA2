@@ -135,46 +135,41 @@ fn no_freed_texture_is_found_without_the_table() {
 #[cfg(windows)]
 #[test]
 fn those_that_wait_have_the_table_between_the_parts() {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
-    use std::time::{Duration, Instant};
-    let longest = |parts: bool| {
-        let table: Table = std::sync::Mutex::new((0..2000).collect());
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+    const MEMBERS: usize = 2000;
+    const WAITERS: usize = 8;
+    let acquired_after = |parts: bool| {
+        let table: Table = std::sync::Mutex::new((0..MEMBERS).collect());
         let wanted = AtomicU32::new(0);
-        let (begun, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        let visited = AtomicUsize::new(0);
+        let begin = std::sync::Barrier::new(WAITERS + 1);
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| {
-                while !begun.load(Acquire) {
-                    std::hint::spin_loop();
-                }
-                let (mut longest, mut times) = (Duration::ZERO, 0);
-                while !over.load(Acquire) {
-                    let began = Instant::now();
-                    drop(held_counted(&table, &wanted));
-                    longest = longest.max(began.elapsed());
-                    times += 1;
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-                (longest, times)
-            });
-            in_parts(&table, &wanted, parts, 0, usize::MAX, |_| {
-                begun.store(true, Release);
-                let until = Instant::now() + Duration::from_micros(50);
-                while Instant::now() < until {
-                    std::hint::spin_loop();
+            let (table, wanted, visited, begin) = (&table, &wanted, &visited, &begin);
+            let waiters: Vec<_> = (0..WAITERS).map(|_| s.spawn(move || {
+                begin.wait();
+                let _held = held_counted(table, wanted);
+                visited.load(SeqCst)
+            })).collect();
+            in_parts(table, wanted, parts, 0, usize::MAX, |_| {
+                let before = visited.fetch_add(1, SeqCst);
+                if before == 0 {
+                    // The walk owns the table. Do not proceed until the
+                    // waiters have actually tried it and registered contention.
+                    begin.wait();
+                    while wanted.load(SeqCst) != WAITERS as u32 {
+                        std::thread::yield_now();
+                    }
                 }
                 true
             });
-            over.store(true, Release);
-            waiter.join().unwrap()
+            assert_eq!(visited.load(SeqCst), MEMBERS);
+            waiters.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
         })
     };
-    // 2,000 of 50 us: 100 ms held.
-    let (whole, _) = longest(false);
-    assert!(whole >= Duration::from_millis(60), "waited for the whole walk: {whole:?}");
-    // (The least of some runs: the machine may be busy with others.)
-    let (least, times) = (0..5).map(|_| longest(true)).min().expect("runs");
-    assert!(least < Duration::from_millis(30), "waited for a part: {least:?}");
-    assert!(times > 5, "{times} times during the walk");
+    assert_eq!(acquired_after(false), vec![MEMBERS; WAITERS], "whole walk holds the table");
+    for part in acquired_after(true) {
+        assert!((1..MEMBERS).contains(&part), "waiter admitted after {part} visits");
+    }
 }
 
 #[test]

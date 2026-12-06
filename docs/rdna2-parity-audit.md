@@ -1,6 +1,258 @@
 # RDNA 2 parity, cache integrity and streaming safety audit
 
-## Status and scope
+## PR #7: Windows CI diagnosis and remaining hardware checks
+
+PR: https://github.com/NootNoot1234/ReVictory-RDNA2/pull/7
+
+The cache refresh and its regression tests are committed and pushed on the
+existing working branch. CI now runs the shader-cache suite explicitly before
+the complete default workspace suite. `.github/scripts/cargo-ci.ps1` preserves
+Cargo's arguments/output and propagates its exit code; on failure it publishes
+bounded excerpts as check annotations. This was needed because Actions log
+archives redirect outside this sandbox's network allowlist. No tests, lint
+levels or required jobs were disabled. Annotations are chunked below GitHub's
+4096-character per-message limit.
+
+### Complete Windows CI confirmation
+
+Run [47590441730](https://github.com/NootNoot1234/ReVictory-RDNA2/actions/runs/47590441730),
+source commit `e2597f4363497486d1cc57795088be7824169245`, completed **success**:
+
+- Default parallel workspace suite and the preceding explicit shader-cache suite
+  (job `145895318847`). Check annotations explicitly confirm both
+  `external_pack_append_is_a_hit_without_a_local_write` and
+  `lookup_imports_complete_records_but_does_not_truncate_a_partial_tail` passed,
+  in both targeted and full-workspace invocations.
+- All-features serial workspace suite (`145895318698`).
+- Default and all-features Clippy with `-D warnings` (`145895318852`).
+- Settings PowerShell tests, locked workspace check and locked release
+  `victory` build (`145895318836`).
+- Required four-job aggregate gate (`145898878684`).
+
+These are Windows CI results, not local Rust execution or RX 6800 XT gameplay
+validation. The earlier partial/failed runs below document the investigation,
+not the final status. The documentation-only commit recording this result
+triggers its own CI; this source-run result does not predict that run.
+
+### Failures reproduced and fixed, without raising MSRV or weakening tests
+
+1. **Clippy incompatible MSRV** (`shader_cache.rs::PackLock::new` / `Drop`).
+   The pinned compiler is newer, but workspace `rust-version` is 1.88;
+   `std::fs::File::lock/unlock` requires 1.89. Replaced those calls with
+   synchronous Win32 `LockFileEx/UnlockFileEx` over the same full-file range.
+   `crates/victory-gpu/Cargo.toml` explicitly enables FileSystem and System_IO
+   bindings. The workspace MSRV and strict `-D warnings` remain unchanged.
+   Both Clippy configurations passed in run `47576453484` (`e844d8e`).
+2. **Windows torn-tail repair access failure** (`ShaderPack::open`,
+   `append_pack_record`). The writer was append-only; opening a separate
+   write-capable flush handle did not grant `SetEndOfFile` access to the
+   handle actually used by `set_len`. The existing
+   `torn_pack_tail_is_repaired_before_future_appends` test failed with OS
+   error 5 (Access is denied), in both targeted and all-features runs.
+   Use a non-truncating read/write writer, then explicitly seek to the
+   validated append point under the same mutex/OS lock. Header checking,
+   mapped-tail unmapping, repair failures' loose-cache fallback, and the
+   failing regression's assertions remain intact.
+
+Run `47576453484` already passed both new refresh tests and 11/12 targeted
+shader-cache tests. Its all-features GPU suite reported 784 passed, one failed,
+45 ignored; the failure was the same unmodified torn-tail test. Workspace
+check, release binary build and settings tests passed. Commit `58e34e0` fixes
+the repair access failure; the PR's subsequent CI result must confirm the
+complete workspace suites, rather than treating the earlier partial pass as
+an all-green result. Historical run `47573172720` diagnostics could not be
+downloaded; these findings come from reproducing its source failures in the
+PR, not from pretending the old logs were available.
+
+3. **WARP versus the deliberately emulated RDNA min/max shortcut**
+   (`victory-shader/src/emit/isa_tests.rs::run/warp_hardware_only`). After the
+   pack repair passed, run `47577347560` exposed five signed-zero mismatches
+   in `v_min3_f16`/`v_max3_f16`, exclusively with `rdna::MAX_MIN` enabled.
+   `lower/operands.rs::max_min/max_min_f16` intentionally omit signed-zero
+   fixups for that hardware-only shortcut; WARP FMin/FMax is allowed either
+   zero sign. Make this classification depend on the tested RDNA bits:
+   skip only those two operations' RDNA shortcut execution on WARP, still
+   decode/lower every case, and retain exact-bit execution of the portable
+   `rdna=0` path. Physical-adapter execution and expected bits/tolerances are
+   unchanged. The classifier regression explicitly requires portable f16
+   min3/max3 and integer min3/max3 cases to remain executable. This is not
+   a translator-output change and does not invalidate valid cache-v3 entries.
+
+4. **Parallel native barrier-test stall:** the default suite's diagnostic
+   run identified `list::groups::gpu::a_planned_global_barrier_orders_compute_passes`
+   as exceeding 60 seconds while the all-features serial suite passed. A
+   subsequent investigation run also stalled and was canceled, so this does
+   not establish the exact blocked native call or a production barrier bug.
+   Both native barrier fixtures now execute their unchanged test bodies in
+   private test processes, avoiding interference from unrelated device/runtime
+   setup in the parallel suite. The parent selects the exact named test and
+   requires both a successful exit and one passed test, preventing a renamed
+   or empty child selection from silently succeeding. All compute passes,
+   barrier combinations and physical-GPU assertions remain unchanged; the
+   workspace suite itself still uses its original parallelism. Temporary
+   60-second fail-fast diagnostics and phase annotations were removed before
+   final validation. This is test-fixture isolation, not a claim that the
+   compiler guard provides production process isolation.
+
+5. **Stack-dump fixture versus concurrent loader tests:** retained timeout
+   diagnostics from run `47583932253` showed the default suite had advanced
+   through GPU/HLE into `victory-loader`, then stopped before the stack-dump
+   fixture completed. `stacks.rs::tests::another_threads_stack_unwinds_to_its_start`
+   calls `dump_stacks`, suspending unrelated test workers while native
+   unwinding can consult loader/unwind locks; the same parallel suite loads
+   and unloads a prepared DLL. This is a source-level lock-order hazard, though
+   no native thread dump established the precise blocked lock. Extract
+   `dump_thread_stacks(ids)` without changing the production all-thread dump;
+   the fixture verifies enumeration finds its live worker and exercises the
+   same complete formatting/unwind path only on that worker, whose lifetime
+   it controls. Retain its handshake and frame/start-address assertions. No
+   test is ignored and no expected frames are relaxed. Initial child-process
+   isolation alone was not a sufficient deterministic fixture: even a small
+   process can have unrelated system/loader threads. The original 60-minute
+   CI job timeout remains; a 15-minute test-step bound leaves time for the
+   failure-only report step to annotate retained output when a fixture stalls.
+   A timeout is a failure, never a pass or a skipped test.
+   Production `stacks.rs::frames_of/dump_stacks` are unchanged: arbitrary
+   suspended-thread unwinding can still encounter native locks. A safe
+   capture/resume/snapshot unwinder needs separate design and validation;
+   do not treat optional diagnostic stack dumps as guaranteed nonblocking.
+
+   Run `47588736482` confirmed the parallel suite still stopped in loader
+   tests, even with the stack fixture restricted to its owned worker; the
+   prepared static-TLS DLL fixture again had not completed. Isolate
+   `prepare::tests::windows_assigns_static_tls_to_a_prepared_dll` in its own
+   exact-name child too. Its `LoadLibraryExW` adds a TLS block to every live
+   process thread; unrelated fixture thread creation/suspension/generated
+   code need not share that process-wide operation. Keep every original
+   prepare/load/index/unload assertion, and require one passed child test.
+   The serial suite passes, but no captured native stack establishes the
+   exact loader wait; this remains fixture interference containment, not a
+   production loader-lock fix.
+
+6. **Scheduler-dependent resource-table test:** run `47587517060` passed
+   Clippy, diagnostics and settings/build, but default GPU tests failed in
+   `resource_tests.rs::those_that_wait_have_the_table_between_the_parts`:
+   the alleged whole-walk wait was only 44 ms versus a 60 ms minimum. The
+   waiter could start timing late; neither that minimum nor the 30 ms
+   partitioned maximum is an ordering proof on a shared runner. Replace
+   sleeps/busy-work/timing minima with eight barrier-started waiters, confirm
+   all have registered contention while the first callback owns the table,
+   and record the visit count at acquisition. Whole walks must exclude all
+   waiters until all 2,000 visits finish; partitioned walks must admit every
+   waiter before the last visit. Production table-locking/1-ms bounded
+   handoff policy is unchanged; this does not promise a real-time OS latency.
+
+### Additional source review and hardware test notes
+
+- **Coherency/barriers:** `emit/lower/memory.rs::find_coherent` still marks
+  selected GLC buffer-load UAVs; it is not a complete image/GLC/SLC/DLC
+  coherency proof. `emit/lower/mod.rs` emits `s_barrier` with mode `0xB`
+  (group sync, global UAV fence, group-shared fence) for UAV-writing shaders,
+  otherwise `0x9`; existing divergent-path/group-sync policy can omit the
+  rendezvous bit to avoid a hang. No speculative all-resource fence or
+  cache-flag reinterpretation is added. Needed on Navi 21: cross-workgroup
+  producer/poller UAV litmus tests and image visibility tests, plus
+  cross-dispatch resource/UAV barrier traces. Do not run a potentially
+  unbounded polling shader without a bounded timeout.
+- **Pressure/spilling:** `emit/architecture.rs::relax_wave32` and
+  `emit/lower/mod.rs::Lower::new` retain the >=64-VGPR/no-LDS/no-cross-half
+  gates; the boundary/safety unit test remains enabled. `spill.rs` concerns
+  guest user-data tables, not measured driver VGPR spill traffic. Validate
+  actual Navi 21 generated ISA, scratch usage and occupancy for representative
+  63/64/128/256 guest-VGPR programs in both safe and cross-half/LDS cases.
+  Do not lower thresholds based on guest counts alone.
+- **Streaming:** `xmem.rs::section_lengths/make_sections` preserve reserved
+  Windows backing, existing 64-MiB splitting and allocation exceptions;
+  `xmem/soft.rs::ahead_pages/touched/beside` retain checked sequential page
+  selection, hole/busy/mapped stops and queue deduplication. No concrete
+  additional fault/remap corruption was established from this source review,
+  so no arbitrary queue cap, section-size or protection change is introduced.
+  Compare explicit read-ahead 0 and 8 over repeated multi-terrain transitions
+  with identical cache/settings; track p95/p99 frame time, fault-handler CPU
+  time, peak commit/working set, view count and mapping queue high-water marks.
+  Then test clean window close with work in flight and verify the exact PID
+  exits and final cache/breadcrumb records survive. CI/WARP is not a sustained
+  RX 6800 XT terrain-streaming or fragmentation test.
+
+## Follow-up: build verification and external cache visibility (2026-12-05)
+
+### Blocking build error: already fixed and verified on Windows CI
+
+`apps/victory/Cargo.toml` now declares `victory-gpu.workspace = true`, and
+`Cargo.lock` lists `victory-gpu` in the `victory` package dependencies (commit
+`95b6a6e`, merged through PR #6 as `ba20bc2`). The functions called by
+`apps/victory/src/run.rs::finish_runtime` are public in
+`crates/victory-gpu/src/pipeline.rs`: `shutdown_workers` and
+`save_pipeline_cache`. `victory-pipeline` is the offline conversion/cache crate;
+changing these call sites to that crate would be incorrect. A transitive
+`victory-hle` dependency does not make a crate directly usable by the app.
+
+GitHub Actions run [47573172720](https://github.com/NootNoot1234/ReVictory-RDNA2/actions/runs/47573172720),
+commit `ba20bc21b101225857c152dcce732e6dce772c5a`, Windows job
+[145840439859](https://github.com/NootNoot1234/ReVictory-RDNA2/actions/runs/47573172720/job/145840439859),
+reports successful steps for:
+
+- `tests/rx6000-settings.ps1`
+- `cargo check --workspace --locked`
+- **`cargo build --locked --release -p victory`**
+
+This verifies the already merged dependency fix, not the new source change
+below. The overall run failed: the separate Clippy, default-test and
+diagnostics-test jobs failed. Their annotations only report exit code 1;
+full log download is blocked in this sandbox, so their root causes are not
+established here. Do not interpret the successful release job as all CI green.
+
+Both requested local commands, `cargo build --release -p victory` and
+`cargo build --locked --release -p victory`, were attempted again; both returned
+`cargo: command not found`. No local Rust/Windows/GPU execution is claimed.
+
+### New confirmed hit-rate defect and fix
+
+Path: `crates/victory-gpu/src/shader_cache.rs`.
+Functions: `ShaderPack::get_decoded`, new `ShaderPack::refresh_index`.
+
+A process's pack index was initialized at startup and imported another writer's
+records only during `put`. If an offline warmer completed an unseen shader
+while a game was already running, the game's next lookup missed the existing
+record and translated it again before its own append finally imported it.
+This is an index-visibility defect, not a GFX11 opcode/key mismatch.
+
+On an absent-key lookup, refresh the index from the last complete record under
+the existing writer mutex and OS file lock, then retry lookup. Cached indexed
+hits retain the existing fast path. The refresh does not append or truncate;
+incomplete tails stay at the last complete boundary for later retry or writer
+repair. The index read lock is released before acquiring the writer mutex,
+maintaining the existing writer-to-index lock order. External records beyond
+the startup mapping use the existing locked positional-read path.
+
+Added regression tests (not executed locally):
+
+- `external_pack_append_is_a_hit_without_a_local_write`: two independent pack
+  handles, writer completion followed by reader lookup, panic if translation
+  occurs, and no file-size change from lookup.
+- `lookup_imports_complete_records_but_does_not_truncate_a_partial_tail`:
+  import a complete record before a partial header/payload, leave the file
+  intact, and see the second record once its remaining bytes arrive.
+
+Local validation for this follow-up: TOML/dependency/lockfile ownership checks,
+Rust syntax/UTF-8 parsing, whitespace checks and reverse patch applicability
+passed. An independent on-disk model imported complete external entries,
+left partial headers/payloads untouched and saw later completion. That model
+is not execution of the Rust code or its regression tests.
+
+The new change leaves the cache-v3 ABI, translation key bytes, wave policy,
+optimizer flags and descriptor/barrier semantics unchanged. It cannot prevent
+simultaneous cold translation in separate workers/processes before either has
+published its result; no same-key single-flight guarantee is claimed. It also
+does not refresh an already indexed older same-key record from another writer.
+No zero-stutter or sustained-memory-safety claim follows from this fix.
+
+Ready-to-apply source diff against local commit `95b6a6e`:
+`docs/rdna2-pack-refresh.patch`. The source is already modified locally; do not
+apply the patch again on this working tree. Historical patches below have
+already been merged and should not be reapplied to current main.
+
+## Original audit: status and scope
 
 The successful RX 6800 XT run and the manual exit during `cd5aaf9ca7c2d8ee` translation are user-verified observations. An unfinished `PSO BEGIN` at that exit is **not evidence of a crash**.
 
@@ -126,9 +378,9 @@ Local checks:
 
 - Syntax/UTF-8 parsing of the changed Rust sources and whitespace checks.
 - Independent file-format/process-lock model reproduced the old hidden-record failure, indexed 128 records from two locked processes correctly, and repaired incomplete header/payload tails. This model is **not execution of the Rust implementation**.
-- The file-lock APIs used are stable since Rust 1.89; the repository pins a newer toolchain.
+- The pack uses Win32 file locks rather than `File::lock` (which would exceed the workspace's Rust 1.88 MSRV).
 
-Not run: Rust type checking, Clippy, repository tests, PowerShell tests, Windows hook installation, RX 6800 XT ISA/occupancy profiling or a long terrain-streaming session. `cargo`, `rustc` and `pwsh` are unavailable locally.
+Not run **locally**: Rust type checking, Clippy, repository tests or PowerShell tests; `cargo`, `rustc` and `pwsh` are unavailable. Windows CI has separately passed both Clippy configurations, both full workspace suites, settings PowerShell tests, workspace check and release build (run `47590441730`, source commit `e2597f4`; exact jobs above). Windows hook installation, RX 6800 XT ISA/occupancy profiling and sustained terrain-streaming validation remain hardware work.
 
 Required Windows checks:
 

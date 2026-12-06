@@ -1325,6 +1325,27 @@ mod gpu {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
 
+    /// These tests own a D3D12 device and exercise native runtime/driver
+    /// synchronization, not shared Rust state. Keep them in private processes
+    /// so the parallel suite cannot change their device/runtime environment.
+    /// The child runs the exact same test, workload and assertions; failure
+    /// (including an accidental empty test selection) must fail the parent.
+    fn isolated_device_test() -> bool {
+        const CHILD: &str = "VICTORY_BARRIER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some_and(|v| v == "1") { return false; }
+        let name = std::thread::current().name().expect("named test thread").to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("start isolated D3D12 barrier test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"),
+            "isolated {name}: {}\n{stdout}\n{stderr}", output.status);
+        true
+    }
+
     const SOURCE: &str = r#"
         #define ROOT "UAV(u0)"
         RWStructuredBuffer<uint> b : register(u0);
@@ -1375,6 +1396,7 @@ mod gpu {
 
     #[test]
     fn a_planned_global_barrier_orders_compute_passes() {
+        if isolated_device_test() { return; }
         let Ok(code) = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")) else {
             return;
         };
@@ -1531,6 +1553,7 @@ mod gpu {
     /// takes: the list closes.
     #[test]
     fn every_planned_global_barrier_closes() {
+        if isolated_device_test() { return; }
         // SAFETY: objects of our own device; nothing runs.
         unsafe {
             let mut device: Option<ID3D12Device> = None;
