@@ -96,6 +96,18 @@ PR, not from pretending the old logs were available.
    capture/resume/snapshot unwinder needs separate design and validation;
    do not treat optional diagnostic stack dumps as guaranteed nonblocking.
 
+   Run `47588736482` confirmed the parallel suite still stopped in loader
+   tests, even with the stack fixture restricted to its owned worker; the
+   prepared static-TLS DLL fixture again had not completed. Isolate
+   `prepare::tests::windows_assigns_static_tls_to_a_prepared_dll` in its own
+   exact-name child too. Its `LoadLibraryExW` adds a TLS block to every live
+   process thread; unrelated fixture thread creation/suspension/generated
+   code need not share that process-wide operation. Keep every original
+   prepare/load/index/unload assertion, and require one passed child test.
+   The serial suite passes, but no captured native stack establishes the
+   exact loader wait; this remains fixture interference containment, not a
+   production loader-lock fix.
+
 6. **Scheduler-dependent resource-table test:** run `47587517060` passed
    Clippy, diagnostics and settings/build, but default GPU tests failed in
    `resource_tests.rs::those_that_wait_have_the_table_between_the_parts`:
