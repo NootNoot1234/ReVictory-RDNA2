@@ -56,7 +56,7 @@ inicjalizacji; to nie jest obietnica, że alokacja/wywołanie sterownika nigdy
 nie zatrzyma CPU.
 
 Log `PERF` (target `victory::perf`, INFO; nie wymaga włączania całego
-`VICTORY_STATS`) obejmuje:
+`VICTORY_STATS_LOG`) obejmuje:
 
 - `translate_inclusive`: czas wykonywania chunków translacji w ścieżce thin;
 - `bind_nested`: `draw::State::bind`, zagnieżdżony w translacji;
@@ -218,7 +218,11 @@ oraz porównanie odtworzonych plików bajt w bajt. Próba `cargo check --workspa
 Clippy i GPU nie uruchomiono lokalnie.** Windows CI uruchomiono w PR #8.
 Pierwszy run `47621479641` zgłosił dwa `items_after_test_module`; funkcje
 `perf_snapshot` przeniesiono przed moduły testów, bez osłabienia lintów.
-Końcowy status jest publikowany w PR; nie utożsamiać go z walidacją sprzętową.
+Run `47621821076` potwierdził obie konfiguracje Clippy i settings/check/release;
+obie ścieżki testów doszły do końcowego xtask i wykryły literówkę nazwy zmiennej
+logowania w tym dokumencie. Poprawiono ją na istniejące `VICTORY_STATS_LOG`,
+bez zmiany testu zgodności przełączników. Końcowy status jest publikowany
+w PR; nie utożsamiać go z walidacją sprzętową.
 
 Na Windows przed pomiarami:
 
