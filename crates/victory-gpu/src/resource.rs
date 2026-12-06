@@ -3793,6 +3793,15 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Preserve only PC texture capabilities actually requested by the title.
+/// Never add UAV/simultaneous-access merely for convenience: that can restrict
+/// driver compression choices. Depth UAVs use a separate colour twin instead.
+#[cfg(windows)]
+fn pc_texture_flags(flags: u32) -> u32 {
+    let flags = flags & 0xf;
+    if flags & 2 != 0 { flags & !4 } else { flags }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -3814,7 +3823,6 @@ fn host_texture_as(
     reserved: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>)> {
     use windows::Win32::Graphics::Direct3D12::*;
-    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return None;
     }
@@ -3822,18 +3830,15 @@ fn host_texture_as(
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
-    d.flags &= PC_FLAGS;
+    d.flags = pc_texture_flags(desc.flags);
     // PC refuses depth targets that are also unordered-access (the console
     // allows both; the title's shadow maps ask for it).
     // The host copy loses the unordered access: shaders write a colour
     // twin instead ([`Twin`]).
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    if d.flags & DEPTH != 0 {
-        if d.flags & UNORDERED != 0 {
-            DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        d.flags &= !UNORDERED;
+    if desc.flags & (DEPTH | UNORDERED) == (DEPTH | UNORDERED) {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     d.format = pc_format(d.format);
     const TARGET: u32 = 1;

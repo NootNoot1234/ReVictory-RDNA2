@@ -166,6 +166,7 @@ impl Meter {
         if status != S_OK {
             return false;
         }
+        crate::perf::present();
         self.frame(hwnd);
         true
     }

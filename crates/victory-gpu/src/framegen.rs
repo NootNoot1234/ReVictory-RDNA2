@@ -727,6 +727,7 @@ unsafe extern "C" fn generate(
     if params.is_null() || context.is_null() {
         return ffi::PARAMETER;
     }
+    let _perf = crate::perf::Span::new(crate::perf::Cpu::FrameGeneration);
     serialized(|| {
         // SAFETY: FFX passes its description; the context is a live
         // Generator's handle slot (contexts are taken off the callback
@@ -836,24 +837,27 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         depth: inputs.depth,
         motion: inputs.motion,
     };
-    let code = if PREPARE_V2.load(Relaxed) {
-        prepare_v2(api, generator, v1)
-    } else {
-        let mut v1 = v1;
-        // SAFETY: a prepare description on a live context, recording on the
-        // title's open host list; the textures are held by that list.
-        let code = serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v1.header) });
-        if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
-            tracing::warn!(
-                code,
-                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with fixed ones (the upscaler's dispatch has no camera position), which may cost quality"
-            );
-            PREPARE_V2.store(true, Relaxed);
+    let code = list.profiled(crate::perf::Gpu::FrameGenerationPrepare, || {
+        let _perf = crate::perf::Span::new(crate::perf::Cpu::FrameGeneration);
+        if PREPARE_V2.load(Relaxed) {
             prepare_v2(api, generator, v1)
         } else {
-            code
+            let mut v1 = v1;
+            // SAFETY: a prepare description on a live context, recording on the
+            // title's open host list; the textures are held by that list.
+            let code = serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v1.header) });
+            if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with fixed ones (the upscaler's dispatch has no camera position), which may cost quality"
+                );
+                PREPARE_V2.store(true, Relaxed);
+                prepare_v2(api, generator, v1)
+            } else {
+                code
+            }
         }
-    };
+    });
     if code != ffi::OK {
         once!(
             warn,

@@ -1002,3 +1002,27 @@ mod tests {
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
     }
 }
+
+/// Physical cores reported for group 0, with SMT siblings counted once.
+/// This is deliberately conservative on multi-group hosts; the effective
+/// process parallelism bounds the pool separately. No logical/SMT guess.
+pub(crate) fn physical_cores() -> Option<usize> {
+    static COUNT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| physical_of(&cpu_sets()))
+}
+
+fn physical_of(sets: &[(u32, u8, u8)]) -> Option<usize> {
+    let cores: std::collections::BTreeSet<_> = sets.iter().map(|s| s.2).collect();
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(test)]
+mod physical_tests {
+    #[test]
+    fn smt_and_efficiency_classes_do_not_invent_cores() {
+        assert_eq!(super::physical_of(&[]), None);
+        assert_eq!(super::physical_of(&[(1, 1, 0), (2, 1, 0), (3, 0, 1)]), Some(2));
+        let mono: Vec<_> = (0..14).map(|i| (u32::from(i), 0, i)).collect();
+        assert_eq!(super::physical_of(&mono), Some(14));
+    }
+}

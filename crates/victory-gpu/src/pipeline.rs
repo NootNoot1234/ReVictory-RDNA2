@@ -1090,3 +1090,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn perf_snapshot() -> (u64, u64, u64, Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (outstanding, active) = make::perf_snapshot();
+    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed), outstanding, active)
+}

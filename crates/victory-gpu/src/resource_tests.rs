@@ -1885,3 +1885,13 @@ fn what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier() {
     submit(reads(streamed));
     assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
 }
+
+#[cfg(windows)]
+#[test]
+fn colour_targets_do_not_gain_compression_restricting_capabilities() {
+    assert_eq!(pc_texture_flags(1), 1); // plain colour RT, no UAV added
+    assert_eq!(pc_texture_flags(1 | 0x20 | 0x100_0000), 1); // no simultaneous access/console bits
+    assert_eq!(pc_texture_flags(1 | 4), 1 | 4); // requested colour UAV is necessary
+    assert_eq!(pc_texture_flags(2 | 4), 2); // depth writes use the existing twin
+    assert_eq!(pc_texture_flags(8), 8); // DENY_SHADER_RESOURCE preserved
+}

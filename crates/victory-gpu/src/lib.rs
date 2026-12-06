@@ -92,6 +92,8 @@ pub mod object;
 pub mod overlay;
 pub mod pipeline;
 #[cfg(windows)]
+pub mod perf;
+#[cfg(windows)]
 mod picked;
 #[cfg(windows)]
 mod card_pool;

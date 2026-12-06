@@ -2584,6 +2584,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _perf = crate::perf::Span::new(crate::perf::Cpu::Bind);
         #[cfg(feature = "diagnostics")]
         self.watch_tables.clear();
         // A pass of ours since the last draw (a depth plane drawn for a
@@ -4324,7 +4325,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let rt = self.rt_begin(list, p);
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        {
+            let _perf = list.perf_scope(crate::perf::Gpu::Compute);
+            // SAFETY: an open list with pipeline, resources and root state bound.
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         #[cfg(feature = "diagnostics")]
         list.rt_end(rt);
         self.buffers_written();
@@ -6341,11 +6346,11 @@ impl State {
                     if vertices == 3 && instances == 1 {
                         self.before_ui_composite(list, p);
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe {
-                        list.list
-                            .DrawInstanced(count, instances, from, first_instance)
-                    };
+                    {
+                        let _perf = list.perf_scope(crate::perf::Gpu::Draw);
+                        // SAFETY: an open list with everything set.
+                        unsafe { list.list.DrawInstanced(count, instances, from, first_instance) };
+                    }
                     self.drew(list, Some(p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
@@ -6466,11 +6471,11 @@ impl State {
             Some(p) if !lost && self.prepare_with(list, p, true, false) => {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-                // SAFETY: an open list with everything set.
-                unsafe {
-                    list.list
-                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-                };
+                {
+                    let _perf = list.perf_scope(crate::perf::Gpu::Draw);
+                    // SAFETY: an open list with everything set.
+                    unsafe { list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance) };
+                }
                 self.drew(list, Some(p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -6829,18 +6834,22 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let rt = if kind == DISPATCH { self.rt_begin(list, p) } else { None };
-        // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        {
+            let kind = if kind == DISPATCH { crate::perf::Gpu::Compute } else { crate::perf::Gpu::Draw };
+            let _perf = list.perf_scope(kind);
+            // SAFETY: an open list with everything set; the scratch buffer and
+            // host copies are kept alive by the list, and the signature is cached.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         #[cfg(feature = "diagnostics")]
         list.rt_end(rt);
         if kind == MESH {

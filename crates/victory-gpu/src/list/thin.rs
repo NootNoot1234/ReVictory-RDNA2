@@ -1011,7 +1011,11 @@ impl Recording {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
+            #[cfg(windows)]
+            let _perf = crate::perf::Span::new(crate::perf::Cpu::Translate);
             let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            #[cfg(windows)]
+            drop(_perf);
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
             let us = began.elapsed().as_micros() as u64;

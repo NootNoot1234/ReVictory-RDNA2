@@ -1,5 +1,10 @@
 # RDNA 2 parity, cache integrity and streaming safety audit
 
+> Follow-up: the new, not yet build-validated performance work is documented
+> in [rdna2-performance.md](rdna2-performance.md). It changes the RDNA2 wave
+> policy revision to 4. Cache policy bytes and green-CI evidence below describe
+> the preceding parity/cache work, not validation of that performance patch.
+
 ## PR #7: Windows CI diagnosis and remaining hardware checks
 
 PR: https://github.com/NootNoot1234/ReVictory-RDNA2/pull/7

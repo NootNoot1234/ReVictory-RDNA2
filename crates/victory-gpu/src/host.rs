@@ -1788,6 +1788,7 @@ pub(crate) struct HostList {
     /// dispatches ([`rtstamps`]).
     #[cfg(feature = "diagnostics")]
     rt: rtstamps::Noted,
+    perf: perf::Noted,
     /// A pass of ours was recorded in the middle of the title's commands
     /// (the depth plane's, [`HostList::twin_use`]): it set a pipeline, a
     /// root signature, a target, viewport and scissor of its own, and the
@@ -4969,6 +4970,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
         let list = self.make_list();
+        if let Ok(list) = &list { list.perf_open(self); }
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -5088,6 +5090,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 rt: rtstamps::Noted::default(),
+                perf: perf::Noted::default(),
             })
         }
     }
@@ -6688,6 +6691,7 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[(usize, bool)], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let _perf = crate::perf::Span::new(crate::perf::Cpu::Submit);
         // Any submission carrying a one-shot linear RT capture (e.g. phone photo
         // or selfie) lands synchronously so CPU encoders reading 2 frames later
         // never race ahead of GPU completion.
@@ -7767,6 +7771,7 @@ impl HostList {
         if !coming_at_submit() {
             self.take_coming();
         }
+        self.perf_close();
         #[cfg(feature = "diagnostics")]
         self.rt_close();
         #[cfg(feature = "diagnostics")]
@@ -7916,6 +7921,7 @@ impl HostList {
     /// idle pool immediately after its GPU fence finishes: defers dropping
     /// `deferred.kept` COM references via [`retire`] when [`bury_lag`] is set.
     pub(crate) fn reset_for_pool(&self) {
+        self.perf_completed();
         if bury_lag() > 0 {
             let kept = std::mem::take(&mut self.deferred().kept);
             if !kept.is_empty() {
@@ -7926,6 +7932,7 @@ impl HostList {
     }
 
     pub(crate) fn reset(&self) {
+        self.perf_reset();
         #[cfg(feature = "diagnostics")]
         if crate::flash::on() {
             crate::flash::ran(self);
@@ -7984,6 +7991,7 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        if crate::perf::enabled() && let Some(h) = host() { self.perf_open(h); }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -9532,6 +9540,7 @@ mod refresh;
 pub(crate) use refresh::*;
 
 mod present;
+mod perf;
 pub(crate) use present::*;
 
 

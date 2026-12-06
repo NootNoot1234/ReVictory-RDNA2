@@ -35,18 +35,25 @@ impl GpuArchitecture {
     }
 
     /// Guest VGPR allocation is a pressure proxy, NOT a driver ISA register
-    /// count or spill measurement. RDNA 2 has no VOPD: preserve low-pressure
-    /// ALU programs as Wave64. No native-Wave64 relaxation may introduce LDS
-    /// exchange, barriers, or cross-half communication.
+    /// count or spill measurement. On RDNA2, prefer Wave32 for light
+    /// compute (<64 guest VGPRs) and native Wave64 for higher pressure.
+    /// No native-Wave64 relaxation may introduce LDS exchange, barriers,
+    /// or cross-half communication.
     pub const fn relax_wave32(self, vgprs: u16, lds_dwords: u32, crosses: bool) -> bool {
         if crosses || lds_dwords != 0 {
             return false;
         }
         match self {
-            Self::Rdna2 => vgprs >= 64,
+            Self::Rdna2 => vgprs < 64,
             Self::Rdna3 => true,
             Self::Unknown => false,
         }
+    }
+    /// Structural complexity is a conservative proxy, not occupancy data.
+    /// Do not relax complex RDNA2 control flow just because VGPRs are low.
+    pub const fn relax_program(self, vgprs: u16, lds: u32, crosses: bool, blocks: usize) -> bool {
+        self.relax_wave32(vgprs, lds, crosses)
+            && (!matches!(self, Self::Rdna2) || blocks <= 32)
     }
 }
 
@@ -83,7 +90,10 @@ pub fn wave_policy_key() -> [u8; 8] {
 }
 
 fn policy_key(arch: GpuArchitecture, enabled: bool) -> [u8; 8] {
-    [b'R', b'D', b'N', b'A', 3, arch as u8, 64, u8::from(enabled)]
+    // Revision 4 changes RDNA2's pressure direction and adds a CFG gate.
+    // Other architectures retain their existing namespace/output policy.
+    let revision = if arch == GpuArchitecture::Rdna2 { 4 } else { 3 };
+    [b'R', b'D', b'N', b'A', revision, arch as u8, 64, u8::from(enabled)]
 }
 
 #[cfg(test)]
@@ -120,7 +130,7 @@ mod tests {
 
     #[test]
     fn cache_policy_isolates_architectures_and_relaxation() {
-        assert_eq!(super::policy_key(Rdna2, true), [0x52, 0x44, 0x4e, 0x41, 3, 2, 64, 1]);
+        assert_eq!(super::policy_key(Rdna2, true), [0x52, 0x44, 0x4e, 0x41, 4, 2, 64, 1]);
         assert_ne!(super::policy_key(Rdna2, true), super::policy_key(Rdna3, true));
         assert_ne!(super::policy_key(Rdna2, true), super::policy_key(Rdna2, false));
         assert_ne!(super::policy_key(Rdna2, false), super::policy_key(Unknown, false));
@@ -128,9 +138,14 @@ mod tests {
 
     #[test]
     fn rdna2_pressure_threshold_and_native_wave64_safety() {
-        assert!(!Rdna2.relax_wave32(63, 0, false));
-        assert!(Rdna2.relax_wave32(64, 0, false));
-        assert!(Rdna2.relax_wave32(256, 0, false));
+        assert!(Rdna2.relax_wave32(63, 0, false));
+        assert!(!Rdna2.relax_wave32(64, 0, false));
+        assert!(!Rdna2.relax_wave32(256, 0, false));
+        assert!(Rdna2.relax_program(32, 0, false, 32));
+        assert!(!Rdna2.relax_program(32, 0, false, 33));
+        assert!(!Rdna2.relax_program(32, 1, false, 1));
+        assert!(!Rdna2.relax_program(32, 0, true, 1));
+        assert!(Rdna3.relax_program(32, 0, false, 128));
         assert!(Rdna3.relax_wave32(32, 0, false));
         for arch in [Unknown, Rdna2, Rdna3] {
             assert!(!arch.relax_wave32(256, 1, false));

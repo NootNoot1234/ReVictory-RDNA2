@@ -859,7 +859,10 @@ pub(crate) fn pipeline(
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         let _call = call("create", name);
         let began = std::time::Instant::now();
-        let made = create();
+        let made = {
+            let _perf = crate::perf::Span::new(crate::perf::Cpu::PsoDriver);
+            create()
+        };
         if let Err(error) = &made {
             victory_core::last_words::breadcrumb(format_args!("PSO DRIVER REFUSED tid={} name={name} error={error}", crate::host::thread_id()));
             if matches!(error.code().0 as u32, 0x887a0005 | 0x887a0006 | 0x887a0007 | 0x887a0020) {
