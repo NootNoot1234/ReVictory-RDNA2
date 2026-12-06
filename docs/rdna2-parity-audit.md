@@ -13,6 +13,27 @@ archives redirect outside this sandbox's network allowlist. No tests, lint
 levels or required jobs were disabled. Annotations are chunked below GitHub's
 4096-character per-message limit.
 
+### Complete Windows CI confirmation
+
+Run [47590441730](https://github.com/NootNoot1234/ReVictory-RDNA2/actions/runs/47590441730),
+source commit `e2597f4363497486d1cc57795088be7824169245`, completed **success**:
+
+- Default parallel workspace suite and the preceding explicit shader-cache suite
+  (job `145895318847`). Check annotations explicitly confirm both
+  `external_pack_append_is_a_hit_without_a_local_write` and
+  `lookup_imports_complete_records_but_does_not_truncate_a_partial_tail` passed,
+  in both targeted and full-workspace invocations.
+- All-features serial workspace suite (`145895318698`).
+- Default and all-features Clippy with `-D warnings` (`145895318852`).
+- Settings PowerShell tests, locked workspace check and locked release
+  `victory` build (`145895318836`).
+- Required four-job aggregate gate (`145898878684`).
+
+These are Windows CI results, not local Rust execution or RX 6800 XT gameplay
+validation. The earlier partial/failed runs below document the investigation,
+not the final status. The documentation-only commit recording this result
+triggers its own CI; this source-run result does not predict that run.
+
 ### Failures reproduced and fixed, without raising MSRV or weakening tests
 
 1. **Clippy incompatible MSRV** (`shader_cache.rs::PackLock::new` / `Drop`).
@@ -359,7 +380,7 @@ Local checks:
 - Independent file-format/process-lock model reproduced the old hidden-record failure, indexed 128 records from two locked processes correctly, and repaired incomplete header/payload tails. This model is **not execution of the Rust implementation**.
 - The pack uses Win32 file locks rather than `File::lock` (which would exceed the workspace's Rust 1.88 MSRV).
 
-Not run **locally**: Rust type checking, Clippy, repository tests or PowerShell tests; `cargo`, `rustc` and `pwsh` are unavailable. Windows CI has separately passed both Clippy configurations, the all-features serial workspace suite, settings PowerShell tests, workspace check and release build (run `47586688100`, commit `ad9705b`); its default parallel suite was still pending when superseded by the next diagnostic run, so this is not full-CI confirmation. Windows hook installation, RX 6800 XT ISA/occupancy profiling and sustained terrain-streaming validation remain hardware work.
+Not run **locally**: Rust type checking, Clippy, repository tests or PowerShell tests; `cargo`, `rustc` and `pwsh` are unavailable. Windows CI has separately passed both Clippy configurations, both full workspace suites, settings PowerShell tests, workspace check and release build (run `47590441730`, source commit `e2597f4`; exact jobs above). Windows hook installation, RX 6800 XT ISA/occupancy profiling and sustained terrain-streaming validation remain hardware work.
 
 Required Windows checks:
 
