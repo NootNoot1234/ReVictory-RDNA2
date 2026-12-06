@@ -130,19 +130,21 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+const COPY_BATCH: usize = 256;
+
 /// Stack-buffered batch of single-descriptor CBV/SRV/UAV copies flushed in one
 /// `ID3D12Device::CopyDescriptors` call per fresh table or template.
 pub(crate) struct PendingCopies {
-    pub(super) dst: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
-    pub(super) src: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    pub(super) dst: [D3D12_CPU_DESCRIPTOR_HANDLE; COPY_BATCH],
+    pub(super) src: [D3D12_CPU_DESCRIPTOR_HANDLE; COPY_BATCH],
     pub(super) len: usize,
 }
 
 impl PendingCopies {
     pub(crate) const fn new() -> Self {
         Self {
-            dst: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 64],
-            src: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 64],
+            dst: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; COPY_BATCH],
+            src: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; COPY_BATCH],
             len: 0,
         }
     }
@@ -164,6 +166,7 @@ impl PendingCopies {
         }
         self.len = 0;
         let Some(host) = host() else { return };
+        crate::perf::descriptor_copy(n as u64);
         // SAFETY: all handles are valid slots of live CBV/SRV/UAV heaps;
         // flushed before any `ListViews` switch or restart.
         unsafe {
@@ -767,4 +770,26 @@ pub(super) fn find_free_run_matches_linear_scan_with_word_skip_and_wraparound() 
     assert_eq!(find_free_run(&taken, 32, 4), None);
     assert_eq!(find_free_run(&taken, 32, 3), Some(61));
     assert_eq!(find_free_run(&taken, 62, 3), Some(0));
+}
+
+#[cfg(test)]
+mod copy_batch_tests {
+    use super::*;
+    #[test]
+    fn large_tables_do_not_flush_at_the_old_64_slot_boundary() {
+        let mut copies = PendingCopies::new();
+        // Fail before adding fake handles if the bounded capacity regresses.
+        assert_eq!(copies.dst.len(), 256);
+        assert_eq!(copies.src.len(), 256);
+        for i in 0..255 {
+            copies.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: i + 1 }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: i + 1024 });
+        }
+        // No D3D call: all copies still buffered, in original order.
+        // Clear before asserting so even a test panic cannot flush fake handles.
+        let n = copies.len;
+        copies.len = 0;
+        assert_eq!(n, 255);
+        assert_eq!(copies.dst[254].ptr, 255);
+        assert_eq!(copies.src[254].ptr, 1278);
+    }
 }

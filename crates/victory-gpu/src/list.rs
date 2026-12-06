@@ -1000,6 +1000,16 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Only an adjacent run of UAV barriers at the SAME command-stream point.
+/// Never cross a transition/alias barrier, much less a draw or dispatch.
+#[cfg(windows)]
+fn coalesce_adjacent_uavs(barriers: &mut Vec<Barrier>) {
+    barriers.dedup_by(|next, previous| {
+        next.kind == 2 && previous.kind == 2 && next.flags == 0 && previous.flags == 0
+            && (previous.first.is_null() || next.first == previous.first)
+    });
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1024,6 +1034,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        coalesce_adjacent_uavs(&mut host);
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -3196,4 +3207,28 @@ mod tests {
         assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
     }
 
+}
+
+#[cfg(all(test, windows))]
+mod perf_barrier_tests {
+    use super::*;
+    #[test]
+    fn only_same_point_uav_duplicates_are_removed() {
+        let named = Barrier { first: std::ptr::without_provenance(1), ..UAV_BARRIER };
+        let other = Barrier { first: std::ptr::without_provenance(2), ..UAV_BARRIER };
+        let alias = Barrier { kind: 1, ..UAV_BARRIER };
+        let transition = Barrier { kind: 0, ..UAV_BARRIER };
+        let mut barriers = vec![named, named, other, UAV_BARRIER, named, transition, named, alias, named];
+        coalesce_adjacent_uavs(&mut barriers);
+        assert_eq!(barriers.len(), 7);
+        assert_eq!(barriers[0].first, named.first);
+        assert_eq!(barriers[1].first, other.first);
+        assert_eq!(barriers[2].first, UAV_BARRIER.first);
+        assert_eq!(barriers[3].kind, 0);
+        assert_eq!(barriers[5].kind, 1);
+        // A resource-local barrier never covers a later global barrier.
+        let mut barriers = vec![named, UAV_BARRIER];
+        coalesce_adjacent_uavs(&mut barriers);
+        assert_eq!(barriers.len(), 2);
+    }
 }

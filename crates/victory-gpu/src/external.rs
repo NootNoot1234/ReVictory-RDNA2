@@ -57,6 +57,13 @@ impl Recording<'_> {
         &self.0.list
     }
 
+    /// Profile an external provider's GPU commands without submitting or waiting.
+    /// Results arrive only when this host list is returned after its GPU fence.
+    pub fn profiled<R>(&self, kind: crate::perf::Gpu, f: impl FnOnce() -> R) -> R {
+        let _perf = self.0.perf_scope(kind);
+        f()
+    }
+
     /// Frame generation's prepare pass `id` was recorded on the list.
     pub(crate) fn prepared(&self, id: u64) {
         self.0.prepared(id);

@@ -923,7 +923,7 @@ impl<'a> Lower<'a> {
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32)
                     && (host_max_wave() == 32
-                        || super::host_architecture().relax_wave32(x.native.vgprs, s.lds_dwords, crosses))
+                        || super::host_architecture().relax_program(x.native.vgprs, s.lds_dwords, crosses, p.blocks.len()))
                 {
                     wave = 32;
                 } else if host_max_wave() == 32 {

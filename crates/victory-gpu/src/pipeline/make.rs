@@ -546,6 +546,7 @@ fn is_compute(shaders: &[Arc<Shader>]) -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    let _perf = crate::perf::Span::new(crate::perf::Cpu::PsoWait);
     // Compute shares the existing critical-pass budget with screen bakes,
     // not an extra per-pipeline timeout (45 new PSOs must not mean 450 s).
     let screen = (p.screen || is_compute(&p.shaders)) && screens_first();
@@ -624,7 +625,7 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (configured_workers() / 4).max(1)
         }
     })
 }
@@ -755,13 +756,25 @@ fn next(screens_only: bool) -> Option<Arc<Pending>> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else one quarter of the logical processors, 1 to 6. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+/// 64), else physical cores minus four (small hosts leave at least one
+/// available core). Unknown topology retains the conservative logical cap.
+/// The explicit override still wins; all workers run below normal by default.
+fn worker_count(asked: Option<usize>, processors: usize, physical: Option<usize>) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => victory_core::workers::auto_pipeline_workers(processors),
+        None => physical.filter(|&n| n > 0).map_or_else(
+            || victory_core::workers::auto_pipeline_workers(processors),
+            |n| n.saturating_sub(4).max(4).min(n.saturating_sub(1).max(1)).min(processors.max(1)).clamp(1, 64),
+        ),
     }
+}
+
+fn configured_workers() -> usize {
+    worker_count(
+        std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+        std::thread::available_parallelism().map_or(2, |n| n.get()),
+        crate::cores::physical_cores(),
+    )
 }
 
 fn screen_worker_count(total: usize, prioritize: bool) -> usize {
@@ -773,12 +786,7 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-        );
+        let workers = configured_workers();
         // Screen-priority workers are part of the budget, not extra CPUs.
         let screens = screen_worker_count(workers, screens_first());
         let general = workers - screens;
@@ -807,9 +815,9 @@ fn spawn_worker(screens_only: bool) -> bool {
         .spawn(move || {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
-            // and the streaming one, which is below normal itself
-            // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // default BELOW_NORMAL; LOWEST remains an explicit opt-in
+            // (`VICTORY_PIPELINE_LOWEST=1`) for pacing-sensitive hosts.
+            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_some_and(|v| v == "1");
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
@@ -891,18 +899,33 @@ fn drained() {
     super::library::save(false);
 }
 
+/// A best-effort snapshot: never wait on the compiler guard's lock. The
+/// outstanding count includes active builds; active is unknown with guard off.
+pub(super) fn perf_snapshot() -> (u64, Option<usize>) {
+    let active = if guard_on() {
+        ACTIVE_JOBS.try_lock().ok().map(|jobs| jobs.iter().filter(|j| j.is_some()).count())
+    } else { None };
+    (waiting(), active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 1);
-        assert_eq!(worker_count(None, 14), 3);
-        assert_eq!(worker_count(None, 24), 6);
-        assert_eq!(worker_count(None, 64), 6);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+        assert_eq!(worker_count(None, 1, None), 1);
+        assert_eq!(worker_count(None, 14, None), 3);
+        assert_eq!(worker_count(None, 24, None), 6);
+        assert_eq!(worker_count(None, 64, None), 6);
+        assert_eq!(worker_count(Some(0), 24, None), 1);
+        assert_eq!(worker_count(Some(20), 24, None), 20);
+        assert_eq!(worker_count(None, 14, Some(14)), 10);
+        assert_eq!(worker_count(None, 28, Some(14)), 10);
+        assert_eq!(worker_count(None, 4, Some(14)), 4);
+        assert_eq!(worker_count(None, 1, Some(1)), 1);
+        assert_eq!(worker_count(None, 4, Some(4)), 3);
+        assert_eq!(worker_count(Some(3), 14, Some(14)), 3);
     }
 
     #[test]

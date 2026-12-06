@@ -437,8 +437,9 @@ pub fn native_fp16() -> bool {
 }
 
 /// Enable architecture-gated Wave32 relaxation (`VICTORY_WAVE32_RELAX=1`).
-/// Native Wave64 hosts must also pass `GpuArchitecture::relax_wave32`: RDNA 2
-/// needs >=64 guest VGPRs, and both RDNA policies reject LDS/cross-half code.
+/// Native Wave64 hosts must also pass `GpuArchitecture::relax_program`: RDNA 2
+/// requires <64 guest VGPRs and a small CFG; both RDNA policies reject
+/// LDS/cross-half code. Pixel stages remain driver-sized (no forced Wave64).
 pub fn wave32_relax() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))

@@ -1557,7 +1557,11 @@ fn record_dispatch_before(
 
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
-    let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
+    let code = list.profiled(victory_gpu::perf::Gpu::Upscale, || {
+        let _perf = victory_gpu::perf::Span::new(victory_gpu::perf::Cpu::Upscale);
+        // SAFETY: the PC dispatch uses resolved host objects and a locked context.
+        unsafe { (host.dispatch)(context, &raw mut dispatch.header) }
+    });
     let mut nr_ran_in_hook = false;
     let nr_hook = if code == OK
         && victory_gpu::neural::on()
