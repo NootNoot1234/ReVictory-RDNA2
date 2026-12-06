@@ -96,6 +96,19 @@ PR, not from pretending the old logs were available.
    capture/resume/snapshot unwinder needs separate design and validation;
    do not treat optional diagnostic stack dumps as guaranteed nonblocking.
 
+6. **Scheduler-dependent resource-table test:** run `47587517060` passed
+   Clippy, diagnostics and settings/build, but default GPU tests failed in
+   `resource_tests.rs::those_that_wait_have_the_table_between_the_parts`:
+   the alleged whole-walk wait was only 44 ms versus a 60 ms minimum. The
+   waiter could start timing late; neither that minimum nor the 30 ms
+   partitioned maximum is an ordering proof on a shared runner. Replace
+   sleeps/busy-work/timing minima with eight barrier-started waiters, confirm
+   all have registered contention while the first callback owns the table,
+   and record the visit count at acquisition. Whole walks must exclude all
+   waiters until all 2,000 visits finish; partitioned walks must admit every
+   waiter before the last visit. Production table-locking/1-ms bounded
+   handoff policy is unchanged; this does not promise a real-time OS latency.
+
 ### Additional source review and hardware test notes
 
 - **Coherency/barriers:** `emit/lower/memory.rs::find_coherent` still marks
@@ -332,9 +345,9 @@ Local checks:
 
 - Syntax/UTF-8 parsing of the changed Rust sources and whitespace checks.
 - Independent file-format/process-lock model reproduced the old hidden-record failure, indexed 128 records from two locked processes correctly, and repaired incomplete header/payload tails. This model is **not execution of the Rust implementation**.
-- The file-lock APIs used are stable since Rust 1.89; the repository pins a newer toolchain.
+- The pack uses Win32 file locks rather than `File::lock` (which would exceed the workspace's Rust 1.88 MSRV).
 
-Not run: Rust type checking, Clippy, repository tests, PowerShell tests, Windows hook installation, RX 6800 XT ISA/occupancy profiling or a long terrain-streaming session. `cargo`, `rustc` and `pwsh` are unavailable locally.
+Not run **locally**: Rust type checking, Clippy, repository tests or PowerShell tests; `cargo`, `rustc` and `pwsh` are unavailable. Windows CI has separately passed both Clippy configurations, the all-features serial workspace suite, settings PowerShell tests, workspace check and release build (run `47586688100`, commit `ad9705b`); its default parallel suite was still pending when superseded by the next diagnostic run, so this is not full-CI confirmation. Windows hook installation, RX 6800 XT ISA/occupancy profiling and sustained terrain-streaming validation remain hardware work.
 
 Required Windows checks:
 
