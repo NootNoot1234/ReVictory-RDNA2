@@ -42,6 +42,8 @@ jobs:
         run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '-p', 'victory-gpu', 'shader_cache::tests::', '--locked')
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Full default workspace suite
+        # Fail a stalled test step early enough to publish retained output.
+        timeout-minutes: 15
         run: .\.github\scripts\cargo-ci.ps1 -CargoArguments @('test', '--workspace', '--locked')
       - name: Default suite failure diagnostics
         if: failure()

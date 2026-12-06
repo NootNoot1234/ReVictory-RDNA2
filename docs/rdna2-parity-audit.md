@@ -87,9 +87,10 @@ PR, not from pretending the old logs were available.
    it controls. Retain its handshake and frame/start-address assertions. No
    test is ignored and no expected frames are relaxed. Initial child-process
    isolation alone was not a sufficient deterministic fixture: even a small
-   process can have unrelated system/loader threads. The original CI job
-   timeout is restored; failed/interrupted Cargo output is retained in the
-   runner temp directory and a failure-only report step can annotate it.
+   process can have unrelated system/loader threads. The original 60-minute
+   CI job timeout remains; a 15-minute test-step bound leaves time for the
+   failure-only report step to annotate retained output when a fixture stalls.
+   A timeout is a failure, never a pass or a skipped test.
    Production `stacks.rs::frames_of/dump_stacks` are unchanged: arbitrary
    suspended-thread unwinding can still encounter native locks. A safe
    capture/resume/snapshot unwinder needs separate design and validation;
