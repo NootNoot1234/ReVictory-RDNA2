@@ -80,10 +80,14 @@ PR, not from pretending the old logs were available.
    calls `dump_stacks`, suspending unrelated test workers while native
    unwinding can consult loader/unwind locks; the same parallel suite loads
    and unloads a prepared DLL. This is a source-level lock-order hazard, though
-   no native thread dump established the precise blocked lock. Run this
-   fixture in an exact-name child process too, retaining its complete dump,
-   parked-thread handshake and frame/start-address assertions. No test is
-   ignored and the child must actually pass one test. The original CI job
+   no native thread dump established the precise blocked lock. Extract
+   `dump_thread_stacks(ids)` without changing the production all-thread dump;
+   the fixture verifies enumeration finds its live worker and exercises the
+   same complete formatting/unwind path only on that worker, whose lifetime
+   it controls. Retain its handshake and frame/start-address assertions. No
+   test is ignored and no expected frames are relaxed. Initial child-process
+   isolation alone was not a sufficient deterministic fixture: even a small
+   process can have unrelated system/loader threads. The original CI job
    timeout is restored; failed/interrupted Cargo output is retained in the
    runner temp directory and a failure-only report step can annotate it.
    Production `stacks.rs::frames_of/dump_stacks` are unchanged: arbitrary

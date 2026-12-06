@@ -101,9 +101,15 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
-    let ids = other_threads();
+    dump_thread_stacks(&other_threads());
+}
+
+/// The same complete dump path for a selected set of threads. Keeping this
+/// separate lets tests inspect only the parked worker they own, not suspend
+/// unrelated fixtures while those may hold native loader/unwind locks.
+fn dump_thread_stacks(ids: &[u32]) {
     eprintln!("VIctory: stacks of {} threads", ids.len());
-    for id in ids {
+    for &id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
             OpenThread(
@@ -215,25 +221,6 @@ mod tests {
 
     #[test]
     fn another_threads_stack_unwinds_to_its_start() {
-        // dump_stacks suspends arbitrary threads while consulting native
-        // unwind tables. In a parallel test process another fixture can be
-        // holding loader/unwind locks (e.g. while loading its prepared DLL).
-        // Keep the complete dump and its assertions, but only suspend the
-        // threads of this private fixture, never unrelated test workers.
-        const CHILD: &str = "VICTORY_STACK_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none_or(|v| v != "1") {
-            let name = std::thread::current().name().expect("named test thread").to_owned();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .expect("start isolated stack-dump test");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success() && stdout.contains("1 passed"),
-                "isolated {name}: {}\n{stdout}\n{stderr}", output.status);
-            return;
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let parked = std::thread::spawn(move || {
@@ -257,7 +244,10 @@ mod tests {
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.
         unsafe { CloseHandle(thread) };
-        dump_stacks();
+        // Exercise enumeration and the full formatting/unwind path without
+        // suspending unrelated test workers in the middle of LoadLibrary.
+        assert!(other_threads().contains(&id));
+        dump_thread_stacks(&[id]);
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
     }
